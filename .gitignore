@@ -1,0 +1,83 @@
+
+# ==========================================
+# VoyageIQ - Git Ignore
+# FastAPI + Docker + PostgreSQL + VS Code
+# ==========================================
+
+# ---------- Environment / Secrets ----------
+.env
+.env.*
+!.env.example
+
+Backend/.env
+Backend/.env.*
+!Backend/.env.example
+
+Frontend/.env
+Frontend/.env.*
+!Frontend/.env.example
+
+# ---------- Python ----------
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+*.so
+
+# Virtual Environments
+.venv/
+venv/
+env/
+ENV/
+
+# Python Tooling
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# ---------- Logs ----------
+*.log
+logs/
+uvicorn.log
+
+# ---------- Database ----------
+*.db
+*.sqlite3
+/voyageiq_before_schema_repair.sql
+
+# ---------- Docker ----------
+postgres_data/
+docker-compose.override.yml
+
+# ---------- VS Code ----------
+.vscode/
+
+# ---------- JetBrains ----------
+.idea/
+
+# ---------- OS Files ----------
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# ---------- Node / Frontend ----------
+node_modules/
+dist/
+build/
+.next/
+coverage/
+playwright-report/
+test-results/
+
+# ---------- Temporary Files ----------
+tmp/
+temp/
+.cache/
+
+# ---------- Secrets ----------
+*.pem
+*.key
+*.crt
+secrets/

@@ -1,0 +1,6 @@
+pytest
+pytest-cov
+pytest-asyncio
+ragas
+deepeval
+httpx

@@ -1,0 +1,5 @@
+# Offline RAG/LLM evaluation dependencies (not required in production Docker image)
+ragas==0.2.2
+langchain-google-genai>=1.0.0
+datasets
+deepeval

@@ -1,0 +1,49 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <defs>
+    <clipPath id="squircleClip">
+      <rect width="64" height="64" rx="16" />
+    </clipPath>
+    <linearGradient id="sunGrad" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#FCD34D" />
+      <stop offset="100%" stop-color="#F59E0B" />
+    </linearGradient>
+    <linearGradient id="leftMoss" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#73974C" />
+      <stop offset="100%" stop-color="#557538" />
+    </linearGradient>
+    <linearGradient id="rightEmerald" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#145A48" />
+      <stop offset="100%" stop-color="#09382C" />
+    </linearGradient>
+  </defs>
+
+  <!-- Squircle Base in Soft Luxury Ivory -->
+  <rect width="64" height="64" rx="16" fill="#FAF6EE" />
+
+  <!-- Landscape: Golden Sun & Alpine Valley -->
+  <g clip-path="url(#squircleClip)">
+    <!-- Golden Rising Sun -->
+    <circle cx="36" cy="22" r="9" fill="url(#sunGrad)" />
+
+    <!-- Left Foreground Moss Hill -->
+    <path
+      d="M -4 68 L -4 36 C 4 28 18 26 30 36 C 38 42 44 52 46 68 Z"
+      fill="url(#leftMoss)"
+    />
+
+    <!-- Subtle organic texture lines on left hill -->
+    <path d="M 2 40 C 10 32 20 32 28 40" stroke="rgba(255,255,255,0.22)" stroke-width="1.2" stroke-linecap="round" fill="none" />
+    <path d="M 0 47 C 10 39 22 40 32 49" stroke="rgba(0,0,0,0.12)" stroke-width="1.2" stroke-linecap="round" fill="none" />
+    <path d="M 0 54 C 8 47 20 48 30 58" stroke="rgba(0,0,0,0.14)" stroke-width="1.2" stroke-linecap="round" fill="none" />
+
+    <!-- Right Background Emerald Mountain -->
+    <path
+      d="M 20 68 C 24 50 36 31 50 31 C 58 31 65 37 70 45 L 70 68 Z"
+      fill="url(#rightEmerald)"
+    />
+
+    <!-- Subtle contour lines on right mountain -->
+    <path d="M 32 58 C 38 44 48 37 56 38" stroke="rgba(255,255,255,0.15)" stroke-width="1.2" stroke-linecap="round" fill="none" />
+    <path d="M 40 66 C 45 54 53 47 62 48" stroke="rgba(0,0,0,0.18)" stroke-width="1.2" stroke-linecap="round" fill="none" />
+  </g>
+</svg>
