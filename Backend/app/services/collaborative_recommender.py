@@ -357,9 +357,17 @@ def build_match_reasons(
     similar_trips_count: int,
     voyageiq_review_rating: Optional[float],
     voyageiq_review_count: int,
+    home_accessible_label: Optional[str] = None,
+    seasonal_reason: Optional[str] = None,
 ) -> list[str]:
     """Generate 2-4 transparent reason bullets for why this recommendation was selected."""
     reasons = []
+
+    if seasonal_reason:
+        reasons.append(seasonal_reason)
+
+    if home_accessible_label:
+        reasons.append(home_accessible_label)
 
     # 1. Travel style match (+40)
     if user_pref and user_pref.travel_style:
@@ -398,16 +406,32 @@ def enrich_and_rank_places(
     user_pref: models.AgentPreference,
     collaborative_signals: dict,
     voyageiq_reviews: dict,
+    home_location: Optional[str] = None,
+    travel_month: Optional[int] = None,
 ) -> list[RankedCandidatePlace]:
     """
     Enrich candidates with Google Places reviews, collaborative filtering signals,
-    and VoyageIQ community review scores, then calculate a balanced composite score.
+    VoyageIQ community review scores, optional home-location reachability, and
+    seasonal suitability scoring for the target travel month.
     """
+    from services.seasonal import assess_destination_season
+
     ranked = []
+    home_loc_clean = (home_location or "").strip()
+    home_country = None
+    home_city = None
+    if home_loc_clean:
+        loc_parts = [p.strip() for p in home_loc_clean.split(",") if p.strip()]
+        home_city = loc_parts[0].lower() if loc_parts else None
+        home_country = loc_parts[-1].lower() if len(loc_parts) >= 2 else (loc_parts[0].lower() if loc_parts else None)
 
     for c in candidates:
         name = c.name or "Destination"
         key = name.strip().lower()
+        addr_lower = (c.address or "").lower()
+        # Skip recommending the exact city the user already lives in unless explicitly searched
+        if home_city and len(home_city) > 2 and key == home_city:
+            continue
 
         # Find matching collaborative signal
         collab_info = None
@@ -457,7 +481,24 @@ def enrich_and_rank_places(
         if viq_rating:
             score_viq = (viq_rating / 5.0) * 15.0
 
-        composite_score = round(min(99.0, max(60.0, score_google + score_pref + score_collab + score_viq - 5.0)), 1)
+        # Component 5: Optional home-location reachability boost (when user configured home location)
+        score_home = 0.0
+        home_reason = None
+        if home_country and (home_country in addr_lower or home_country in key):
+            score_home = 6.0
+            home_reason = f"Easy trip from your home in {home_loc_clean}"
+
+        # Component 6: Seasonal suitability factor (for current or requested travel month)
+        season_info = assess_destination_season(
+            name,
+            address=c.address,
+            travel_month=travel_month,
+            latitude=c.latitude,
+            primary_type=c.primary_type,
+        )
+        score_season = float(season_info.get("score_delta", 0.0))
+
+        composite_score = round(min(99.0, max(45.0, score_google + score_pref + score_collab + score_viq + score_home + score_season - 6.0)), 1)
 
         match_reasons = build_match_reasons(
             name,
@@ -466,7 +507,9 @@ def enrich_and_rank_places(
             g_reviews_count,
             similar_count,
             viq_rating,
-            viq_count
+            viq_count,
+            home_accessible_label=home_reason,
+            seasonal_reason=season_info.get("reason"),
         )
 
         cover_img = c.cover_image or get_destination_cover_image(name)
@@ -497,7 +540,10 @@ def enrich_and_rank_places(
             voyageiq_review_rating=viq_rating or 4.9,
             voyageiq_review_count=viq_count if viq_count > 0 else 0,
             voyageiq_sample_review=viq_quote,
-            match_reasons=match_reasons
+            match_reasons=match_reasons,
+            seasonal_badge=season_info.get("seasonal_badge"),
+            seasonal_suitability=season_info.get("suitability"),
+            seasonal_advisory=season_info.get("advisory"),
         ))
 
     ranked.sort(key=lambda x: x.score, reverse=True)

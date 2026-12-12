@@ -153,6 +153,8 @@ CURATED_DESTINATIONS = [
 async def get_recommendations(
     query: Optional[str] = Query(None, description="Optional search query or specific destination name"),
     client_id: Optional[int] = Query(None, description="Optional client ID to personalize recommendations based on history"),
+    travel_month: Optional[int] = Query(None, ge=1, le=12, description="Optional target month (1-12) for seasonal ranking"),
+    travel_date: Optional[str] = Query(None, description="Optional target date or month name (e.g. '2026-07-15' or 'July')"),
     current_user: Optional[models.Agent] = Depends(get_optional_current_user),
     db: Session = Depends(get_db),
     places_service: Optional[PlacesService] = Depends(_get_places_service),
@@ -204,6 +206,9 @@ async def get_recommendations(
         search_query = f"top travel destinations {' '.join(parts)}".strip() if parts else "top scenic travel destinations"
 
     # 4. Fetch candidates from Google Places API if available
+    home_loc = getattr(preferences, "home_location", None) if preferences else None
+    home_curr = getattr(preferences, "home_currency", None) if preferences else None
+
     candidates = []
     if places_service is not None:
         try:
@@ -214,6 +219,26 @@ async def get_recommendations(
             )
         except Exception as exc:
             logger.warning("Places API search error (using curated multi-source fallback): %s", exc)
+
+        # If user configured a home location and didn't force an explicit search query,
+        # also fetch nearby / regional destinations from their home region cleanly
+        if home_loc and not (query and query.strip()):
+            try:
+                from services.location_currency import extract_country_from_location
+                region_hint = extract_country_from_location(home_loc) or home_loc
+                regional_query = f"top scenic travel destinations in {region_hint}"
+                regional_hits = await places_service.search_text(
+                    query=regional_query,
+                    max_results=6,
+                    language_code="en",
+                )
+                seen_names = {c.name.strip().lower() for c in candidates if getattr(c, "name", None)}
+                for rh in regional_hits:
+                    if getattr(rh, "name", None) and rh.name.strip().lower() not in seen_names:
+                        candidates.append(rh)
+                        seen_names.add(rh.name.strip().lower())
+            except Exception as exc:
+                logger.warning("Home-location regional search skipped: %s", exc)
 
     # 5. Fallback or augment with curated destinations if external API returns few results
     if not candidates:
@@ -231,12 +256,18 @@ async def get_recommendations(
                 reviews_sample=[]
             ))
 
-    # 6. Score & Enrich with Google Places + Collaborative Filtering + VoyageIQ Reviews
+    # 6. Score & Enrich with Google Places + Collaborative Filtering + VoyageIQ Reviews + Seasonal Factors
+    import calendar as _calendar
+    from services.seasonal import resolve_target_month
+    eff_month = resolve_target_month(travel_month=travel_month, travel_date=travel_date)
+
     ranked_places = enrich_and_rank_places(
         candidates,
         preferences,
         collaborative_signals,
-        voyageiq_reviews
+        voyageiq_reviews,
+        home_location=home_loc,
+        travel_month=eff_month,
     )
 
     # Fetch real Google Places photos in parallel for top recommendations
@@ -260,6 +291,11 @@ async def get_recommendations(
         collaborative_insights={
             "similar_destinations_tracked": len(collaborative_signals),
             "user_travel_style": preferences.travel_style or "Exploration",
+            "seasonal_month": _calendar.month_name[eff_month],
         },
-        community_reviews_count=len(voyageiq_reviews)
+        community_reviews_count=len(voyageiq_reviews),
+        user_home_location=home_loc,
+        user_home_currency=home_curr,
+        target_month=eff_month,
+        target_month_label=_calendar.month_name[eff_month],
     )

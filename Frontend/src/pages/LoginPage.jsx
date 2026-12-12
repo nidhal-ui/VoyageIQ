@@ -32,7 +32,11 @@ export default function LoginPage() {
 
       if (mode === 'login') {
         const data = await api.post('/login', { email, password });
-        login(data.access_token, { name: email.split('@')[0], email, role: effectiveRole });
+        login(data.access_token, {
+          name: data.name || email.split('@')[0],
+          email: data.email || email,
+          role: effectiveRole,
+        });
         if (effectiveRole === 'organizer') {
           navigate('/organizer');
         } else {
@@ -47,7 +51,11 @@ export default function LoginPage() {
         }
       } else {
         const data = await api.post('/register', { name, email, password });
-        login(data.access_token, { name, email, role: effectiveRole });
+        login(data.access_token, {
+          name: data.name || name,
+          email: data.email || email,
+          role: effectiveRole,
+        });
         if (effectiveRole === 'organizer') {
           navigate('/organizer');
         } else {

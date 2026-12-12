@@ -1,11 +1,14 @@
-from fastapi import APIRouter, Depends, Query
+from typing import Optional
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.orm import Session
 
 import models
 import schemas
-from deps import get_current_user, get_db
+from deps import get_current_user, get_optional_current_user, get_db
 from ai.planner import extract_travel_requirements
 from ai.parser import normalize_travel_requirements
+from ai.date_utils import extract_date_from_text, parse_and_validate_travel_date, resolve_reference_today
+from ai.planner_agent import evaluate_planner_turn
 from services.destination_resolver import resolve_destination, suggest_destinations
 from rag.document_builder import build_destination_document
 from rag.chunker import chunk_destination_document
@@ -37,6 +40,40 @@ def extract_preferences(request: schemas.PlannerExtractRequest):
     )
     normalized_data = normalize_travel_requirements(extracted_data)
     return normalized_data
+
+
+@router.post(
+    "/planner/evaluate",
+    response_model=schemas.PlannerEvaluateResponse,
+    summary="Evaluate readiness and validate all travel requirements before planning",
+)
+async def evaluate_planner_readiness(
+    request: schemas.PlannerEvaluateRequest,
+    current_user: Optional[models.Agent] = Depends(get_optional_current_user),
+    db: Session = Depends(get_db),
+):
+    """
+    Agent endpoint that validates every schema field (destination, dates, duration,
+    group size, budget, travel style, daily window, stay preference), halts on invalid
+    inputs, answers mid-flow questions via RAG, and signals readiness when complete.
+    """
+    pref = crud.get_preference(db, current_user.id) if current_user else None
+    home_loc = request.home_location or (getattr(pref, "home_location", None) if pref else None)
+    home_curr = request.home_currency or (getattr(pref, "home_currency", None) if pref else None)
+    clean_state = dict(request.current_state or {})
+    if current_user and not home_loc:
+        clean_state.pop("home_location", None)
+        clean_state.pop("home_currency", None)
+    return await evaluate_planner_turn(
+        user_message=request.user_message,
+        current_state=clean_state,
+        pending_step=request.pending_step,
+        pending_destination_options=request.pending_destination_options,
+        chat_history=request.chat_history,
+        client_today=request.client_today,
+        home_location=home_loc,
+        home_currency=home_curr,
+    )
 
 @router.get(
     "/destinations/resolve",
@@ -87,9 +124,23 @@ async def travel_chatbot(request: schemas.ChatbotRequest):
     try:
         q_text = request.question or ""
         no_stay_requested = contains_any_term(q_text, (
-            "no stay", "no hotel", "don't want stay", "dont want stay",
+            "no stay", "no hotel", "no stays", "remove stay", "remove hotel", "clear stay",
+            "don't want stay", "dont want stay", "don't need stay", "dont need stay",
             "friend's house", "friends house", "staying with friend", "skip stay", "day trip"
         ))
+        wants_stay_change = (not no_stay_requested) and contains_any_term(q_text, (
+            "include stay", "include stays", "add stay", "add a stay", "want stay", "want a stay",
+            "need stay", "need a stay", "need hotel", "change stay", "switch stay", "select stay",
+            "pick hotel", "book hotel", "show stays"
+        ))
+        matched_hotel_name = None
+        if getattr(document, "hotels", None) and (wants_stay_change or contains_any_term(q_text, ("hotel", "stay", "resort"))):
+            q_low = q_text.lower()
+            for h in document.hotels[:6]:
+                hname = (h.get("name") or "").strip()
+                if hname and hname.lower() in q_low:
+                    matched_hotel_name = hname
+                    break
         is_weather_or_stay_q = contains_any_term(q_text, (
             "weather", "rain", "temperature", "pack", "packing", "climate",
             "hotel", "hotels", "stay", "stays", "resort", "resorts", "lodging"
@@ -221,8 +272,9 @@ async def travel_chatbot(request: schemas.ChatbotRequest):
             extra_lines.append("[CURRENT USER ITINERARY]\n" + "\n".join(itin_summary))
         extra_context = "\n\n".join(extra_lines) if extra_lines else None
 
-        # 6b. Agentic itinerary modification when user asks to change/add/remove/reschedule stops
-        is_edit_intent = bool(request.current_itinerary) and contains_any_term(q_text, (
+        # 6b. Agentic itinerary modification when user asks to change/add/remove/reschedule activity stops
+        is_pure_stay_change = bool(no_stay_requested or wants_stay_change or matched_hotel_name)
+        is_edit_intent = (not is_pure_stay_change) and bool(request.current_itinerary) and contains_any_term(q_text, (
             "add", "remove", "replace", "swap", "change", "update", "move", "skip",
             "edit", "reschedule", "earlier", "later", "more relaxed", "fewer"
         )) and not contains_any_term(q_text, ("what", "how", "where", "why", "tell me", "which", "weather", "pack"))
@@ -260,6 +312,8 @@ async def travel_chatbot(request: schemas.ChatbotRequest):
         )
         if no_stay_requested:
             answer = "Got it — I've cleared the overnight stay from your plan.\n\n" + answer
+        elif matched_hotel_name:
+            answer = f"Got it — I've updated your selected stay to **{matched_hotel_name}** and recalculated your trip budget.\n\n" + answer
 
         chunk_info = [
             schemas.RetrievedChunkInfo(title=c.title, section=c.section)
@@ -271,6 +325,8 @@ async def travel_chatbot(request: schemas.ChatbotRequest):
             destination=request.destination,
             retrieved_chunks=chunk_info,
             clear_selected_stay=True if no_stay_requested else None,
+            enable_stays=True if (wants_stay_change or matched_hotel_name) else None,
+            selected_hotel_name=matched_hotel_name,
         )
     finally:
         # 8. Clear the temporary Vector Store
@@ -289,6 +345,19 @@ async def plan_trip_endpoint(
     """
     Executes the full agentic AI workflow to orchestrate a travel plan.
     """
+    # Strictly validate travel date before starting any RAG / LLM orchestration
+    ref_today = resolve_reference_today(request.client_today)
+    validated_start_date = None
+    if request.start_date:
+        validated_start_date, date_err = parse_and_validate_travel_date(request.start_date, reference_today=ref_today)
+        if date_err:
+            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=date_err)
+    else:
+        prompt_date, prompt_date_err = extract_date_from_text(request.prompt, reference_today=ref_today)
+        if prompt_date_err:
+            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=prompt_date_err)
+        validated_start_date = prompt_date
+
     # Build personalization context
     p_context = personalization_service.build_context(db, current_user.id, request.client_id)
 
@@ -301,11 +370,18 @@ async def plan_trip_endpoint(
     if request.trip_id:
         crud.get_trip(db, request.trip_id, current_user.id)
 
+    pref = crud.get_preference(db, current_user.id)
+    home_loc = request.home_location or (getattr(pref, "home_location", None) if pref else None)
+    home_curr = request.home_currency or (getattr(pref, "home_currency", None) if pref else None)
+
     return await plan_trip(
         enhanced_prompt,
         group_size=request.group_size,
         markup_percentage=request.markup_percentage,
+        start_date=validated_start_date,
         db=db,
         user_id=current_user.id,
-        trip_id=request.trip_id
+        trip_id=request.trip_id,
+        home_location=home_loc,
+        home_currency=home_curr,
     )

@@ -7,6 +7,14 @@
 
 import { api } from '../api.js';
 
+function getLocalTodayIso() {
+  const now = new Date();
+  const y = now.getFullYear();
+  const m = String(now.getMonth() + 1).padStart(2, '0');
+  const d = String(now.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
 /**
  * Plan a trip using the AI planner.
  * @param {object} params
@@ -16,8 +24,9 @@ import { api } from '../api.js';
  * @param {number} [params.client_id] — optional client ID for organizer flow
  * @returns {Promise<object>} — PlanTripResponse shape
  */
-export async function planTrip({ prompt, group_size = 1, markup_percentage = 10, client_id = null }) {
-  const body = { prompt, group_size, markup_percentage };
+export async function planTrip({ prompt, group_size = 1, markup_percentage = 10, start_date = null, client_id = null }) {
+  const body = { prompt, group_size, markup_percentage, client_today: getLocalTodayIso() };
+  if (start_date) body.start_date = start_date;
   if (client_id) body.client_id = client_id;
   return api.post('/ai/plan-trip', body);
 }
@@ -31,6 +40,26 @@ export async function extractPreferences(prompt, currentDestination = null) {
   return api.post('/ai/planner/extract', {
     prompt,
     ...(currentDestination ? { current_destination: currentDestination } : {}),
+  });
+}
+
+/**
+ * Evaluate a conversational turn against the full planner requirement schema.
+ */
+export async function evaluatePlannerTurn({
+  user_message,
+  current_state = {},
+  pending_step = null,
+  pending_destination_options = [],
+  chat_history = [],
+}) {
+  return api.post('/ai/planner/evaluate', {
+    user_message,
+    current_state,
+    pending_step,
+    pending_destination_options,
+    chat_history,
+    client_today: getLocalTodayIso(),
   });
 }
 
@@ -406,12 +435,15 @@ export async function searchPlaces(query) {
 }
 
 /**
- * Get ranked recommendations based on user preferences with aesthetic nature imagery.
+ * Get ranked recommendations based on user preferences with aesthetic nature imagery and seasonal scoring.
  */
-export async function getRecommendations(query = '', client_id = null) {
+export async function getRecommendations(query = '', client_id = null, travelMonth = null) {
   const params = [];
   if (query && query.trim()) params.push(`query=${encodeURIComponent(query.trim())}`);
   if (client_id) params.push(`client_id=${client_id}`);
+  if (travelMonth !== null && travelMonth !== undefined && travelMonth !== '') {
+    params.push(`travel_month=${encodeURIComponent(travelMonth)}`);
+  }
   const qs = params.length > 0 ? `?${params.join('&')}` : '';
   const data = await api.get(`/recommendations${qs}`);
   if (data?.places) {

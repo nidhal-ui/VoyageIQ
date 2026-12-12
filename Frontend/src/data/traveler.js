@@ -29,8 +29,8 @@ export const TRAVELER_TRIPS = [
 ];
 
 export const TRAVELER_PROFILE = {
-  name: 'Traveler',
-  email: '',
+  name: 'Alex Traveler',
+  email: 'demo@voyageiq.com',
   preferences: {
     travel_style: 'Luxury Boutique',
     dietary: 'Vegetarian',

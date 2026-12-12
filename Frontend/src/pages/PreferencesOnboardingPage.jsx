@@ -2,7 +2,13 @@ import React, { useState, useEffect, useRef } from 'react';
 import { useNavigate, Link } from 'react-router-dom';
 import { Logo, Hamburger, PrimaryButton, Spinner, ErrorBanner } from '../components/NavElements';
 import { userApi } from '../services/organizerService';
-import { getRecommendations } from '../services/plannerService';
+import { getRecommendations, resolveDestination } from '../services/plannerService';
+import {
+  inferCurrencyFromLocation,
+  formatCurrencyAmount,
+  getBudgetTiersForCurrency,
+  getCurrencyLabel,
+} from '../utils/locationCurrency';
 import { getSavedTours, fetchSavedTours, toggleSaveTour } from '../services/savedService';
 import { DESTINATIONS } from '../data/destinations';
 import { useAuth } from '../context/AuthContext';
@@ -235,13 +241,20 @@ export default function PreferencesOnboardingPage({ onMenuOpen }) {
   const navigate = useNavigate();
   const { user } = useAuth();
 
-  // Wizard state: 1: Style, 2: Landscapes, 3: Activities, 4: Budget & Pace
+  // Wizard state: 1: Home Location (Optional), 2: Style, 3: Landscapes, 4: Activities, 5: Budget & Pace
   const [wizardStep, setWizardStep] = useState(1);
   const [showRecommendations, setShowRecommendations] = useState(false);
 
   const [loading, setLoading] = useState(false);
   const [initialLoading, setInitialLoading] = useState(true);
   const [error, setError] = useState('');
+
+  // Optional home location & derived currency
+  const [homeLocation, setHomeLocation] = useState('');
+  const [homeCurrency, setHomeCurrency] = useState(null);
+  const [locationSuggestions, setLocationSuggestions] = useState([]);
+  const [resolvingLocation, setResolvingLocation] = useState(false);
+  const hasLoadedSavedBudgetRef = useRef(false);
 
   // Preference selections
   const [selectedStyle, setSelectedStyle] = useState('Boutique & Comfort');
@@ -328,8 +341,16 @@ export default function PreferencesOnboardingPage({ onMenuOpen }) {
       try {
         const pref = await userApi.getPreferences();
         if (pref) {
+          if (pref.home_location) {
+            setHomeLocation(pref.home_location);
+            const inferred = inferCurrencyFromLocation(pref.home_location);
+            setHomeCurrency(pref.home_currency || inferred.currency || 'USD');
+          }
           if (pref.travel_style) setSelectedStyle(pref.travel_style);
-          if (pref.budget) setSelectedBudget(pref.budget);
+          if (pref.budget) {
+            setSelectedBudget(pref.budget);
+            hasLoadedSavedBudgetRef.current = true;
+          }
           if (pref.preferred_destination_types) {
             const types = pref.preferred_destination_types
               .split(', ')
@@ -384,6 +405,91 @@ export default function PreferencesOnboardingPage({ onMenuOpen }) {
     setSelectedActivities(prev => prev.filter(a => a !== act));
   }
 
+  function applyHomeLocation(rawText, resolvedCanonical = null) {
+    const rawStr = resolvedCanonical !== null ? String(resolvedCanonical || '') : String(rawText || '');
+    const trimmed = rawStr.trim();
+    // Preserve raw typing (spaces between words like "New York") instead of stripping trailing spaces onChange
+    setHomeLocation(resolvedCanonical !== null ? trimmed : rawStr);
+    if (!trimmed) {
+      if (homeCurrency !== null) {
+        hasLoadedSavedBudgetRef.current = false;
+        setSelectedBudget(4000);
+      }
+      setHomeCurrency(null);
+      return;
+    }
+    const inferred = inferCurrencyFromLocation(trimmed);
+    const nextCurrency = inferred.currency || 'USD';
+    const currencyChanged = nextCurrency !== homeCurrency;
+    setHomeCurrency(nextCurrency);
+    if (currencyChanged || !hasLoadedSavedBudgetRef.current) {
+      hasLoadedSavedBudgetRef.current = false;
+      const tiers = getBudgetTiersForCurrency(nextCurrency);
+      if (tiers[1]) setSelectedBudget(tiers[1].id);
+    }
+  }
+
+  async function handleLookupHomeLocation(queryOverride = null) {
+    const q = (queryOverride !== null ? queryOverride : homeLocation).trim();
+    if (q.length < 2) {
+      setLocationSuggestions([]);
+      return null;
+    }
+    setResolvingLocation(true);
+    try {
+      const res = await resolveDestination(q);
+      const list = [];
+      if (res?.canonical) {
+        list.push(res.canonical);
+      }
+      if (Array.isArray(res?.candidates)) {
+        res.candidates.forEach((c) => {
+          const name = typeof c === 'string' ? c : (c.canonical || c.name || c.description);
+          if (name && !list.includes(name)) list.push(name);
+        });
+      }
+      setLocationSuggestions(list.slice(0, 5));
+      return res?.canonical || list[0] || null;
+    } catch {
+      setLocationSuggestions([]);
+      return null;
+    } finally {
+      setResolvingLocation(false);
+    }
+  }
+
+  function resolvedQueryMatches(a, b) {
+    return a.trim().toLowerCase() === b.trim().toLowerCase();
+  }
+
+  function handleSkipHomeLocation() {
+    hasLoadedSavedBudgetRef.current = false;
+    setHomeLocation('');
+    setHomeCurrency(null);
+    setLocationSuggestions([]);
+    setSelectedBudget(4000);
+    setWizardStep(2);
+  }
+
+  async function handleStepContinue() {
+    if (wizardStep === 1) {
+      const clean = homeLocation.trim();
+      if (!clean) {
+        handleSkipHomeLocation();
+        return;
+      }
+      const localCheck = inferCurrencyFromLocation(clean);
+      if (!localCheck.matched && clean.length >= 2) {
+        const canonical = await handleLookupHomeLocation(clean);
+        if (canonical) {
+          applyHomeLocation(canonical, canonical);
+          setLocationSuggestions([]);
+        }
+      }
+    }
+    setWizardStep((prev) => Math.min(5, prev + 1));
+  }
+
   async function handleSaveAndDiscover(e) {
     if (e) e.preventDefault();
     setLoading(true);
@@ -393,16 +499,34 @@ export default function PreferencesOnboardingPage({ onMenuOpen }) {
     if (selectedPace) {
       actsToSave.push(`Pace: ${selectedPace}`);
     }
+    const cleanBudget = Number(selectedBudget);
+    if (!Number.isFinite(cleanBudget) || cleanBudget <= 0) {
+      setLoading(false);
+      setError('Please pick a budget tier or enter your target trip budget.');
+      return;
+    }
+
+    const cleanHome = homeLocation.trim();
+    const inferredCheck = inferCurrencyFromLocation(cleanHome);
+    const resolvedCurr = cleanHome
+      ? (homeCurrency && (inferredCheck.matched || homeCurrency !== 'USD') ? homeCurrency : (inferredCheck.matched ? inferredCheck.currency : null))
+      : null;
 
     const payload = {
       travel_style: selectedStyle,
       budget: selectedBudget,
       preferred_destination_types: selectedDestTypes.join(', '),
       preferred_activities: actsToSave.join(', '),
+      home_location: cleanHome || null,
+      home_currency: resolvedCurr,
     };
 
     try {
-      await userApi.setPreferences(payload);
+      const savedPref = await userApi.setPreferences(payload);
+      if (savedPref) {
+        setHomeLocation(savedPref.home_location || '');
+        setHomeCurrency(savedPref.home_currency || null);
+      }
 
       // Fetch dynamic multi-source recommendations from backend (Google Places + Collaborative + VoyageIQ Reviews)
       try {
@@ -468,11 +592,14 @@ export default function PreferencesOnboardingPage({ onMenuOpen }) {
   }
 
   const stepsMeta = [
-    { num: 1, label: 'Travel Style', title: 'How do you like to travel?', subtitle: 'Pick the travel style that feels most like you.' },
-    { num: 2, label: 'Landscapes', title: 'Where do you want to wake up?', subtitle: 'Pick the kinds of places and scenery you’re drawn to.' },
-    { num: 3, label: 'Activities', title: 'What do you enjoy doing on trips?', subtitle: 'Choose a few favorite things to do, or add your own.' },
-    { num: 4, label: 'Budget & Pace', title: 'What budget and pace feel right?', subtitle: 'Choose a comfortable per-trip budget and how fast you like your days to move.' },
+    { num: 1, label: 'Home Location', title: 'Where are you based? (Optional)', subtitle: 'Add your home city so we show budgets in your local currency and suggest nearby getaways — or skip this step anytime.' },
+    { num: 2, label: 'Travel Style', title: 'How do you like to travel?', subtitle: 'Pick the travel style that feels most like you.' },
+    { num: 3, label: 'Landscapes', title: 'Where do you want to wake up?', subtitle: 'Pick the kinds of places and scenery you’re drawn to.' },
+    { num: 4, label: 'Activities', title: 'What do you enjoy doing on trips?', subtitle: 'Choose a few favorite things to do, or add your own.' },
+    { num: 5, label: 'Budget & Pace', title: 'What budget and pace feel right?', subtitle: 'Choose a comfortable per-trip budget and how fast you like your days to move.' },
   ];
+
+  const activeBudgetTiers = getBudgetTiersForCurrency(homeCurrency);
 
   const currentStepInfo = stepsMeta[wizardStep - 1];
 
@@ -547,7 +674,7 @@ export default function PreferencesOnboardingPage({ onMenuOpen }) {
                   color: '#0D141B', marginBottom: 12,
                 }}>
                   <Sparkles size={14} color="#C4A15B" />
-                  <span>Step {wizardStep} of 4 · {currentStepInfo.label}</span>
+                  <span>Step {wizardStep} of 5 · {currentStepInfo.label}</span>
                 </div>
 
                 {/* Progress Bar */}
@@ -558,7 +685,7 @@ export default function PreferencesOnboardingPage({ onMenuOpen }) {
                 }}>
                   <div style={{
                     position: 'absolute', top: 0, left: 0, bottom: 0,
-                    width: `${(wizardStep / 4) * 100}%`,
+                    width: `${(wizardStep / 5) * 100}%`,
                     backgroundColor: '#0D141B',
                     borderRadius: 9999,
                     transition: 'width 0.3s cubic-bezier(0.16, 1, 0.3, 1)',
@@ -615,9 +742,178 @@ export default function PreferencesOnboardingPage({ onMenuOpen }) {
               {error && <ErrorBanner message={error} />}
 
               {/* ─────────────────────────────────────────────────────────────
-                  STEP 1: PRIMARY TRAVEL VIBE & PHILOSOPHY
+                  STEP 1: OPTIONAL HOME LOCATION & LOCAL CURRENCY
                   ───────────────────────────────────────────────────────────── */}
               {wizardStep === 1 && (
+                <div style={{ maxWidth: 660, margin: '0 auto', width: '100%', display: 'flex', flexDirection: 'column', gap: 18 }}>
+                  <div style={{
+                    backgroundColor: 'rgba(255,255,255,0.85)',
+                    border: '1.5px solid rgba(13,20,27,0.1)',
+                    borderRadius: 20,
+                    padding: '28px 26px',
+                    boxShadow: '0 8px 30px rgba(13,20,27,0.05)',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 18,
+                  }}>
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                        <div style={{
+                          width: 38, height: 38, borderRadius: 11,
+                          backgroundColor: 'rgba(196,161,91,0.16)',
+                          display: 'flex', alignItems: 'center', justifyContent: 'center',
+                        }}>
+                          <MapPin size={18} color="#9A7835" />
+                        </div>
+                        <div>
+                          <div style={{ fontSize: '0.94rem', fontWeight: 700, color: '#0D141B' }}>Home City or Country</div>
+                          <div style={{ fontSize: '0.78rem', color: '#6b7280' }}>Completely optional — you can add, edit, or remove this anytime in Profile.</div>
+                        </div>
+                      </div>
+                      {homeLocation.trim() && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            applyHomeLocation('');
+                            setLocationSuggestions([]);
+                          }}
+                          style={{
+                            display: 'inline-flex', alignItems: 'center', gap: 5,
+                            padding: '6px 12px', borderRadius: 9999,
+                            backgroundColor: 'rgba(220,38,38,0.08)', color: '#B91C1C',
+                            border: 'none', fontSize: '0.75rem', fontWeight: 600, cursor: 'pointer',
+                          }}
+                        >
+                          <X size={13} /> Clear location
+                        </button>
+                      )}
+                    </div>
+
+                    <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
+                      <div style={{ position: 'relative', flex: '1 1 280px' }}>
+                        <input
+                          type="text"
+                          value={homeLocation}
+                          onChange={(e) => applyHomeLocation(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') {
+                              e.preventDefault();
+                              handleLookupHomeLocation();
+                            }
+                          }}
+                          placeholder="e.g. Kochi, India · London, UK · Tokyo, Japan"
+                          style={{
+                            width: '100%',
+                            padding: '13px 16px',
+                            borderRadius: 12,
+                            border: '1.5px solid rgba(13,20,27,0.16)',
+                            backgroundColor: '#FFFFFF',
+                            color: '#0D141B',
+                            fontSize: '0.92rem',
+                            outline: 'none',
+                            boxSizing: 'border-box',
+                          }}
+                        />
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => handleLookupHomeLocation()}
+                        disabled={resolvingLocation || homeLocation.trim().length < 2}
+                        style={{
+                          padding: '12px 18px',
+                          borderRadius: 12,
+                          border: '1.5px solid rgba(13,20,27,0.15)',
+                          backgroundColor: '#0D141B',
+                          color: '#F2EBE4',
+                          fontSize: '0.84rem',
+                          fontWeight: 600,
+                          cursor: resolvingLocation || homeLocation.trim().length < 2 ? 'default' : 'pointer',
+                          opacity: homeLocation.trim().length < 2 ? 0.5 : 1,
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          gap: 8,
+                        }}
+                      >
+                        {resolvingLocation ? <Spinner size={14} color="#F2EBE4" /> : <Globe size={15} />}
+                        Verify Place
+                      </button>
+                    </div>
+
+                    {locationSuggestions.length > 0 && (
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                        <span style={{ fontSize: '0.75rem', fontWeight: 600, color: '#6b7280', textTransform: 'uppercase', letterSpacing: '0.04em' }}>
+                          Suggested matches (click to use):
+                        </span>
+                        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+                          {locationSuggestions.map((cand) => {
+                            const active = resolvedQueryMatches(homeLocation, cand);
+                            return (
+                              <button
+                                key={cand}
+                                type="button"
+                                onClick={() => {
+                                  applyHomeLocation(cand, cand);
+                                  setLocationSuggestions([]);
+                                }}
+                                style={{
+                                  display: 'inline-flex', alignItems: 'center', gap: 6,
+                                  padding: '7px 14px', borderRadius: 9999,
+                                  backgroundColor: active ? '#0D141B' : 'rgba(13,20,27,0.06)',
+                                  color: active ? '#F2EBE4' : '#0D141B',
+                                  border: '1px solid rgba(13,20,27,0.12)',
+                                  fontSize: '0.8rem', fontWeight: 600, cursor: 'pointer',
+                                }}
+                              >
+                                <MapPin size={12} color={active ? '#C4A15B' : '#4B5563'} />
+                                {cand}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Currency & recommendation behavior preview */}
+                    <div style={{
+                      padding: '14px 16px',
+                      borderRadius: 14,
+                      backgroundColor: homeLocation.trim() ? 'rgba(16,185,129,0.08)' : 'rgba(13,20,27,0.04)',
+                      border: homeLocation.trim() ? '1px solid rgba(16,185,129,0.22)' : '1px solid rgba(13,20,27,0.08)',
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: 12,
+                      flexWrap: 'wrap',
+                    }}>
+                      {homeLocation.trim() ? (
+                        <>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                            <DollarSign size={16} color="#059669" />
+                            <span style={{ fontSize: '0.83rem', color: '#065F46', fontWeight: 500 }}>
+                              Detected local currency: <strong>{getCurrencyLabel(homeCurrency || 'USD')} ({homeCurrency || 'USD'})</strong>
+                            </span>
+                          </div>
+                          <span style={{
+                            fontSize: '0.73rem', fontWeight: 700, padding: '3px 10px',
+                            borderRadius: 9999, backgroundColor: '#065F46', color: '#FFFFFF',
+                          }}>
+                            Active
+                          </span>
+                        </>
+                      ) : (
+                        <span style={{ fontSize: '0.82rem', color: '#4B5563', lineHeight: 1.45 }}>
+                          If you skip this step, we won’t lock you to a home currency — you’ll see multi-currency options in the planner and worldwide picks.
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {/* ─────────────────────────────────────────────────────────────
+                  STEP 2: PRIMARY TRAVEL VIBE & PHILOSOPHY
+                  ───────────────────────────────────────────────────────────── */}
+              {wizardStep === 2 && (
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 20 }}>
                   <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))', gap: 14 }}>
                     {TRAVEL_STYLES.map(style => {
@@ -684,9 +980,9 @@ export default function PreferencesOnboardingPage({ onMenuOpen }) {
               )}
 
               {/* ─────────────────────────────────────────────────────────────
-                  STEP 2: PREFERRED LANDSCAPES & TERRAINS
+                  STEP 3: PREFERRED LANDSCAPES & TERRAINS
                   ───────────────────────────────────────────────────────────── */}
-              {wizardStep === 2 && (
+              {wizardStep === 3 && (
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 20 }}>
                   <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '0 4px' }}>
                     <span style={{ fontSize: '0.84rem', color: '#4B5563' }}>
@@ -752,7 +1048,7 @@ export default function PreferencesOnboardingPage({ onMenuOpen }) {
               {/* ─────────────────────────────────────────────────────────────
                   STEP 3: SIGNATURE ACTIVITIES & PASSIONS
                   ───────────────────────────────────────────────────────────── */}
-              {wizardStep === 3 && (
+              {wizardStep === 4 && (
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 24 }}>
                   <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '0 4px' }}>
                     <span style={{ fontSize: '0.84rem', color: '#4B5563' }}>
@@ -882,18 +1178,25 @@ export default function PreferencesOnboardingPage({ onMenuOpen }) {
               )}
 
               {/* ─────────────────────────────────────────────────────────────
-                  STEP 4: INVESTMENT TIER & TRAVEL PACE
+                  STEP 5: INVESTMENT TIER & TRAVEL PACE
                   ───────────────────────────────────────────────────────────── */}
-              {wizardStep === 4 && (
+              {wizardStep === 5 && (
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 32 }}>
 
-                  {/* Section 4A: Budget / Investment Tier */}
+                  {/* Section 5A: Budget / Investment Tier */}
                   <div>
-                    <label style={{ display: 'block', fontSize: '0.86rem', fontWeight: 700, color: '#0D141B', marginBottom: 12, letterSpacing: '-0.01em' }}>
-                      Typical Trip Budget
-                    </label>
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap', marginBottom: 12 }}>
+                      <label style={{ fontSize: '0.86rem', fontWeight: 700, color: '#0D141B', letterSpacing: '-0.01em' }}>
+                        Typical Trip Budget {homeCurrency ? `(${homeCurrency})` : '(USD default)'}
+                      </label>
+                      <span style={{ fontSize: '0.76rem', color: '#6b7280' }}>
+                        {homeLocation.trim()
+                          ? `Localized for ${homeLocation.trim()}`
+                          : 'Using USD tiers (home location skipped)'}
+                      </span>
+                    </div>
                     <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))', gap: 12 }}>
-                      {BUDGET_TIERS.map(b => {
+                      {activeBudgetTiers.map(b => {
                         const active = selectedBudget === b.id;
                         return (
                           <button
@@ -927,6 +1230,62 @@ export default function PreferencesOnboardingPage({ onMenuOpen }) {
                           </button>
                         );
                       })}
+                    </div>
+
+                    {/* Exact Custom Budget Fill Box */}
+                    <div style={{
+                      marginTop: 14,
+                      padding: '14px 16px',
+                      borderRadius: 14,
+                      backgroundColor: 'rgba(255,255,255,0.78)',
+                      border: '1px solid rgba(13,20,27,0.1)',
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: 12,
+                      flexWrap: 'wrap',
+                    }}>
+                      <div>
+                        <div style={{ fontSize: '0.8rem', fontWeight: 600, color: '#0D141B' }}>
+                          Or enter your exact budget
+                        </div>
+                        <div style={{ fontSize: '0.73rem', color: '#6b7280' }}>
+                          For quick local getaways or custom trip spends ({homeCurrency || 'USD'})
+                        </div>
+                      </div>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                        <span style={{ fontSize: '0.84rem', fontWeight: 700, color: '#4B5563' }}>
+                          {homeCurrency || 'USD'}
+                        </span>
+                        <input
+                          type="number"
+                          min="1"
+                          value={selectedBudget || ''}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            if (val === '') {
+                              setSelectedBudget(0);
+                              return;
+                            }
+                            const parsed = Number(val);
+                            if (Number.isFinite(parsed) && parsed >= 0) {
+                              setSelectedBudget(Math.round(parsed));
+                            }
+                          }}
+                          placeholder="e.g. 5000"
+                          style={{
+                            width: 140,
+                            padding: '8px 12px',
+                            borderRadius: 10,
+                            border: '1.5px solid rgba(13,20,27,0.16)',
+                            backgroundColor: '#FFFFFF',
+                            color: '#0D141B',
+                            fontSize: '0.88rem',
+                            fontWeight: 600,
+                            outline: 'none',
+                          }}
+                        />
+                      </div>
                     </div>
                   </div>
 
@@ -970,6 +1329,62 @@ export default function PreferencesOnboardingPage({ onMenuOpen }) {
                         );
                       })}
                     </div>
+
+                    {/* Exact Custom Budget Fill Box */}
+                    <div style={{
+                      marginTop: 14,
+                      padding: '14px 16px',
+                      borderRadius: 14,
+                      backgroundColor: 'rgba(255,255,255,0.78)',
+                      border: '1px solid rgba(13,20,27,0.1)',
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: 12,
+                      flexWrap: 'wrap',
+                    }}>
+                      <div>
+                        <div style={{ fontSize: '0.8rem', fontWeight: 600, color: '#0D141B' }}>
+                          Or enter your exact budget
+                        </div>
+                        <div style={{ fontSize: '0.73rem', color: '#6b7280' }}>
+                          For quick local getaways or custom trip spends ({homeCurrency || 'USD'})
+                        </div>
+                      </div>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                        <span style={{ fontSize: '0.84rem', fontWeight: 700, color: '#4B5563' }}>
+                          {homeCurrency || 'USD'}
+                        </span>
+                        <input
+                          type="number"
+                          min="1"
+                          value={selectedBudget || ''}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            if (val === '') {
+                              setSelectedBudget(0);
+                              return;
+                            }
+                            const parsed = Number(val);
+                            if (Number.isFinite(parsed) && parsed >= 0) {
+                              setSelectedBudget(Math.round(parsed));
+                            }
+                          }}
+                          placeholder="e.g. 5000"
+                          style={{
+                            width: 140,
+                            padding: '8px 12px',
+                            borderRadius: 10,
+                            border: '1.5px solid rgba(13,20,27,0.16)',
+                            backgroundColor: '#FFFFFF',
+                            color: '#0D141B',
+                            fontSize: '0.88rem',
+                            fontWeight: 600,
+                            outline: 'none',
+                          }}
+                        />
+                      </div>
+                    </div>
                   </div>
 
                 </div>
@@ -1004,7 +1419,7 @@ export default function PreferencesOnboardingPage({ onMenuOpen }) {
                   flexWrap: 'wrap',
                   boxShadow: '0 -10px 30px rgba(242, 235, 228, 0.95)',
                 }}>
-                  {/* Back button */}
+                  {/* Back button or Skip Home Location button */}
                   {wizardStep > 1 ? (
                     <button
                       type="button"
@@ -1020,28 +1435,50 @@ export default function PreferencesOnboardingPage({ onMenuOpen }) {
                       <ArrowLeft size={16} /> Back
                     </button>
                   ) : (
-                    <div style={{ width: 80 }} />
+                    <button
+                      type="button"
+                      onClick={handleSkipHomeLocation}
+                      style={{
+                        display: 'inline-flex', alignItems: 'center', gap: 6,
+                        padding: '11px 20px', borderRadius: 9999,
+                        backgroundColor: 'transparent', border: '1.5px solid rgba(13,20,27,0.18)',
+                        color: '#4B5563', fontSize: '0.84rem', fontWeight: 600,
+                        cursor: 'pointer', transition: 'all 0.18s ease',
+                      }}
+                    >
+                      Skip this step <ArrowRight size={14} />
+                    </button>
                   )}
 
                   {/* Center selection summary */}
                   <div style={{ fontSize: '0.82rem', color: '#6b7280', fontWeight: 500, textAlign: 'center' }}>
-                    {wizardStep === 1 && `Selected: ${selectedStyle}`}
-                    {wizardStep === 2 && `${selectedDestTypes.length} landscapes selected`}
-                    {wizardStep === 3 && `${selectedActivities.length} activities selected`}
-                    {wizardStep === 4 && `~$${selectedBudget.toLocaleString()} · ${selectedPace}`}
+                    {wizardStep === 1 && (homeLocation.trim() ? `${homeLocation.trim()} (${homeCurrency || 'USD'})` : 'Optional — you can skip and add anytime later')}
+                    {wizardStep === 2 && `Selected: ${selectedStyle}`}
+                    {wizardStep === 3 && `${selectedDestTypes.length} landscapes selected`}
+                    {wizardStep === 4 && `${selectedActivities.length} activities selected`}
+                    {wizardStep === 5 && `~${formatCurrencyAmount(selectedBudget, homeCurrency || 'USD')} · ${selectedPace}`}
                   </div>
 
                   {/* Continue or Save CTA */}
-                  {wizardStep < 4 ? (
+                  {wizardStep < 5 ? (
                     <PrimaryButton
                       type="button"
-                      onClick={() => setWizardStep(prev => Math.min(4, prev + 1))}
+                      onClick={handleStepContinue}
+                      disabled={resolvingLocation}
                       style={{
                         display: 'inline-flex', alignItems: 'center', gap: 8,
                         padding: '12px 30px', borderRadius: 9999, fontSize: '0.9rem',
                       }}
                     >
-                      Continue <ArrowRight size={16} />
+                      {resolvingLocation ? (
+                        <>
+                          <Spinner size={15} color="#F2EBE4" /> Resolving…
+                        </>
+                      ) : (
+                        <>
+                          Continue <ArrowRight size={16} />
+                        </>
+                      )}
                     </PrimaryButton>
                   ) : (
                     <PrimaryButton
@@ -1111,8 +1548,13 @@ export default function PreferencesOnboardingPage({ onMenuOpen }) {
                   <span style={{ fontSize: '0.78rem', fontWeight: 600, backgroundColor: '#0D141B', color: '#F2EBE4', padding: '4px 12px', borderRadius: 9999 }}>
                     {selectedStyle}
                   </span>
+                  {homeLocation.trim() && (
+                    <span style={{ fontSize: '0.78rem', fontWeight: 500, backgroundColor: 'rgba(16,185,129,0.1)', color: '#065F46', padding: '4px 12px', borderRadius: 9999, display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                      <MapPin size={12} /> {homeLocation.trim()} ({homeCurrency || 'USD'})
+                    </span>
+                  )}
                   <span style={{ fontSize: '0.78rem', fontWeight: 500, backgroundColor: 'rgba(13,20,27,0.06)', color: '#0D141B', padding: '4px 12px', borderRadius: 9999 }}>
-                    Budget ~${selectedBudget.toLocaleString()}
+                    Budget ~{formatCurrencyAmount(selectedBudget, homeCurrency || 'USD')}
                   </span>
                   <span style={{ fontSize: '0.78rem', fontWeight: 500, backgroundColor: 'rgba(196,161,91,0.18)', color: '#854D0E', padding: '4px 12px', borderRadius: 9999 }}>
                     {selectedPace}
@@ -1284,6 +1726,24 @@ export default function PreferencesOnboardingPage({ onMenuOpen }) {
                           }}>
                             {collabTag}
                           </span>
+                          {dest.seasonal_badge && (
+                            <span style={{
+                              fontSize: '0.7rem', fontWeight: 700,
+                              padding: '3px 10px', borderRadius: 9999,
+                              backgroundColor: dest.seasonal_suitability === 'peak'
+                                ? 'rgba(16,185,129,0.12)'
+                                : (dest.seasonal_suitability === 'caution' || dest.seasonal_suitability === 'off_season')
+                                  ? 'rgba(217,119,6,0.14)'
+                                  : 'rgba(13,20,27,0.06)',
+                              color: dest.seasonal_suitability === 'peak'
+                                ? '#065F46'
+                                : (dest.seasonal_suitability === 'caution' || dest.seasonal_suitability === 'off_season')
+                                  ? '#92400E'
+                                  : '#374151',
+                            }}>
+                              {dest.seasonal_badge}
+                            </span>
+                          )}
                         </div>
 
                         {/* Description */}

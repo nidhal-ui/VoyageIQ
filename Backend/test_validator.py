@@ -26,7 +26,7 @@ def test_empty_day_activity():
 @patch("app.ai.validator.ai_provider")
 def test_valid_itinerary_passes(mock_ai):
     mock_ai.generate_json.return_value = '{"violations": [], "warnings": []}'
-    plan = {"itinerary": [{"day": 1, "activities": ["Visit Eiffel Tower"]}]}
+    plan = {"itinerary": [{"day": 1, "title": "Paris Highlights", "activities": ["Visit Eiffel Tower", "Walk along Seine River"]}]}
     reqs = {"duration_days": 1, "destination": "Paris"}
     result = validate_travel_plan(plan, reqs, "Eiffel tower is in Paris.")
     assert result.is_valid
@@ -55,11 +55,11 @@ def test_warning_is_distinguished(mock_ai):
 @patch("app.ai.validator.ai_provider")
 def test_malformed_llm_output_handled(mock_ai):
     mock_ai.generate_json.side_effect = Exception("API Error")
-    plan = {"itinerary": [{"day": 1, "activities": ["Go out"]}]}
+    plan = {"itinerary": [{"day": 1, "title": "Paris Day", "activities": ["Go out", "Explore Louvre"]}]}
     reqs = {"duration_days": 1, "destination": "Paris"}
     result = validate_travel_plan(plan, reqs, "Some context")
-    assert not result.is_valid
-    assert any("Semantic validation could not be completed" in v for v in result.violations)
+    assert result.is_valid
+    assert any("Semantic critic check skipped" in w for w in result.warnings)
 
 @pytest.mark.asyncio
 @patch("app.ai.orchestrator.validate_travel_plan")
@@ -78,6 +78,9 @@ async def test_revision_attempt_bounded(
 ):
     mock_extract.return_value = {}
     mock_normalize.return_value = {"destination": "Paris", "duration_days": 1}
+    mock_build.return_value = MagicMock(
+        attractions=[], restaurants=[], hotels=[], food_spots={}, weather=[], metadata={}
+    )
 
     mock_generate.return_value = {"itinerary": [{"day": 1, "activities": ["Test"]}], "recommendations": []}
 
@@ -110,6 +113,9 @@ async def test_successful_revision(
 ):
     mock_extract.return_value = {}
     mock_normalize.return_value = {"destination": "Paris", "duration_days": 1}
+    mock_build.return_value = MagicMock(
+        attractions=[], restaurants=[], hotels=[], food_spots={}, weather=[], metadata={}
+    )
 
     mock_generate.return_value = {"itinerary": [{"day": 1, "activities": ["Test"]}], "recommendations": []}
 

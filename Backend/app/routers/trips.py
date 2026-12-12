@@ -90,12 +90,27 @@ def list_community_plans(
         elif duration_days == 0:
             duration_days = 3
 
+        plan_currency = "USD"
+        if getattr(t, "quote_details", None):
+            try:
+                import json as _json
+                qd = _json.loads(t.quote_details) if isinstance(t.quote_details, str) else t.quote_details
+                if isinstance(qd, dict) and qd.get("currency"):
+                    plan_currency = str(qd["currency"]).strip().upper()
+            except Exception:
+                pass
+        elif getattr(t, "quotes", None):
+            q0 = t.quotes[0]
+            if getattr(q0, "currency", None):
+                plan_currency = str(q0.currency).strip().upper()
+
         result.append(
             schemas.CommunityPlanOut(
                 id=t.id,
                 destination=t.destination,
                 duration_days=duration_days,
                 budget=t.budget,
+                currency=plan_currency,
                 status=t.status,
                 traveler_name="You" if is_mine else _safe_traveler_name(t),
                 is_mine=is_mine,

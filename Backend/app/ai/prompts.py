@@ -23,11 +23,12 @@ Rules:
 7. Add assumptions only when a safe inference is made based on travel patterns.
 8. Ensure high reliability in JSON parsing. No trailing commas, no markdown wrapping.
 9. Append missing critical B2B fields (like number_of_travelers, room_configuration, client_budget, and target_margin) to the follow_up_questions array so the agent knows to provide them.
-10. Ensure `group_size` is always an integer (e.g. 2, not "2 adults").
+10. Ensure `group_size` is always an integer reflecting ALL travelers (including the user). For example, "with 2 of my friends" or "me and 2 friends" (even with typos like "friendds" or "frnds") means `group_size: 3`; "2 of us" or "couple" means `group_size: 2`.
 11. If an already-selected `Current Destination` is provided, DO NOT change `destination` unless the user explicitly asks to switch/change destinations (e.g., "instead", "switch to", "change destination"). Phrases like "go there", "visit there", or "planning a trip" refer to the Current Destination, NEVER a new place.
 12. Extract `time_window` if the user mentions specific hours or time constraints (e.g., "9 AM - 6 PM", "morning to evening", "back by 5 PM", "afternoon only").
-13. Extract `needs_stay`: set `true` if the user indicates they want/need stays or hotels (e.g., "stays included", "with stay", "include hotel", "need accommodation", "book rooms"), `false` if they say no stay/hotel, day trip, or staying with friends/family, and `null` if not mentioned.
+13. Extract `needs_stay`: set `true` ONLY if the user explicitly asks for stays/hotels/accommodation, `false` ONLY if they explicitly say no stay/hotel, staying with friends/family, or a single 1-day "day trip" (NEVER treat a multi-day phrase like "3 day trip" as no stay!), and `null` if stays were not mentioned.
 14. Extract `is_question`: set `true` if the user is asking an informational question about the destination (e.g., weather, hotels, places to visit, food, packing, transport, or whether a budget is enough), otherwise `false`.
+15. Understand natural shorthand/typos like "1k rupees" (`budget_amount: 1000, budget_currency: "INR"`), "two days" (`duration_days: 2`), etc.
 
 Return ONLY valid JSON.
 """

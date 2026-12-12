@@ -28,7 +28,7 @@ def test_generate_grounded_response_chat_history_summary():
     with patch("rag.generator.ai_provider.count_tokens") as mock_count, \
          patch("rag.generator.ai_provider.generate_text") as mock_gen:
 
-        mock_count.return_value = 1500 # triggers summary
+        mock_count.return_value = 20000 # triggers summary (> 16000 CHAT_HISTORY_TOKEN_LIMIT)
 
         # generate_text called twice: once for summary, once for response
         mock_gen.side_effect = ["This is a summary", "This is the final response"]

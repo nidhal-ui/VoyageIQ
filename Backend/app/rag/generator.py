@@ -183,7 +183,7 @@ def apply_chat_itinerary_edit(
             "role": "user",
             "content": (
                 f"Verified Places Context:\n{places_context}\n\n"
-                f"Current Itinerary JSON:\n{json.dumps(current_itinerary)}\n\n"
+                f"Current Itinerary JSON:\n{json.dumps(current_itinerary, default=str)}\n\n"
                 f"User Request: {query}"
             ),
         }

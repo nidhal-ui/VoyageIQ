@@ -27,7 +27,18 @@ config = context.config
 database_url = os.getenv("DATABASE_URL")
 if database_url:
     if database_url.startswith("postgres://"):
-        database_url = database_url.replace("postgres://", "postgresql://", 1)
+        database_url = database_url.replace("postgres://", "postgresql+psycopg2://", 1)
+    elif database_url.startswith("postgresql+psycopg://"):
+        try:
+            import psycopg  # noqa: F401
+        except ImportError:
+            database_url = database_url.replace("postgresql+psycopg://", "postgresql+psycopg2://", 1)
+    elif database_url.startswith("postgresql://"):
+        try:
+            import psycopg2  # noqa: F401
+            database_url = database_url.replace("postgresql://", "postgresql+psycopg2://", 1)
+        except ImportError:
+            pass
     # Escape % for ConfigParser
     database_url = database_url.replace('%', '%%')
     config.set_main_option("sqlalchemy.url", database_url)

@@ -12,7 +12,7 @@ from ai.prompts import (
 
 
 
-def extract_travel_requirements(user_prompt: str, current_destination: str = None) -> dict:
+def extract_travel_requirements(user_prompt: str, current_destination: str = None, reference_today=None) -> dict:
     prompt_with_context = (
         f"Current Destination: {current_destination}\nUser Message: {user_prompt}"
         if current_destination
@@ -47,24 +47,49 @@ def extract_travel_requirements(user_prompt: str, current_destination: str = Non
     # Ensure the raw user prompt is explicitly preserved
     data["raw_user_prompt"] = user_prompt
 
+    # Validate explicit or LLM-extracted travel start_date
+    from ai.date_utils import extract_date_from_text, parse_and_validate_travel_date
+    prompt_date, prompt_date_err = extract_date_from_text(user_prompt, reference_today=reference_today)
+    if prompt_date_err:
+        data["start_date"] = None
+        data["date_error"] = prompt_date_err
+    elif prompt_date:
+        data["start_date"] = prompt_date
+        data["date_error"] = None
+    elif data.get("start_date"):
+        parsed_llm_date, llm_date_err = parse_and_validate_travel_date(
+            str(data["start_date"]),
+            reference_today=reference_today,
+        )
+        if llm_date_err:
+            data["start_date"] = None
+            data["date_error"] = llm_date_err
+        else:
+            data["start_date"] = parsed_llm_date
+            data["date_error"] = None
+    else:
+        data["date_error"] = None
+
     # Lock existing destination unless user explicitly asks to switch/change destinations
-    from ai.nlp_utils import contains_any_term as _contains_any_term
-    explicit_switch = _contains_any_term(
-        user_prompt,
-        ("instead", "switch to", "change destination", "rather go to", "new trip to", "actually let's go to", "actually go to")
-    )
+    from ai.nlp_utils import detect_destination_change_intent
+    explicit_switch, switch_target = detect_destination_change_intent(user_prompt)
     if current_destination and not explicit_switch:
         data["destination"] = current_destination
         data["is_destination_typo"] = False
         data["did_you_mean"] = None
         data["destination_suggestions"] = []
         return data
+    if explicit_switch and switch_target:
+        llm_dest = (data.get("destination") or "").strip()
+        if not llm_dest or llm_dest.lower() == (current_destination or "").strip().lower():
+            data["destination"] = switch_target
 
     # Destination resolution, spellchecking and suggestion generation (only when an actual destination was extracted)
     try:
         from services.destination_resolver import resolve_destination
         candidate_dest = (data.get("destination") or "").strip()
         if candidate_dest:
+            data["raw_destination"] = candidate_dest
             resolved = resolve_destination(candidate_dest)
             if resolved.get("canonical"):
                 data["destination"] = resolved["canonical"]

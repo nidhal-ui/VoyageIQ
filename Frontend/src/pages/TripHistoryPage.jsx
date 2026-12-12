@@ -6,20 +6,32 @@ import { resolveAestheticLocationImage, fetchPlacePhoto } from '../services/plan
 import { Trash2 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { getSavedTours, fetchSavedTours, isTourSaved, toggleSaveTour } from '../services/savedService';
+import { formatCurrencyAmount } from '../utils/locationCurrency';
+
+function parseCalendarDate(dateStr) {
+  if (!dateStr) return null;
+  const isoM = String(dateStr).trim().match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (isoM) {
+    return new Date(Number(isoM[1]), Number(isoM[2]) - 1, Number(isoM[3]));
+  }
+  const d = new Date(dateStr);
+  return Number.isNaN(d.getTime()) ? null : d;
+}
 
 function formatTripDates(startDateStr, endDateStr) {
   if (!startDateStr && !endDateStr) return 'Flexible Dates';
   try {
-    const start = startDateStr ? new Date(startDateStr) : null;
-    const end = endDateStr ? new Date(endDateStr) : null;
+    const start = parseCalendarDate(startDateStr);
+    const end = parseCalendarDate(endDateStr);
 
-    if (start && end && !isNaN(start.getTime()) && !isNaN(end.getTime())) {
-      const diffTime = Math.abs(end - start);
-      const diffDays = Math.ceil(diffTime / (1000 * 60 * 60 * 24)) || 1;
+    if (start && end) {
+      const startUtc = Date.UTC(start.getFullYear(), start.getMonth(), start.getDate());
+      const endUtc = Date.UTC(end.getFullYear(), end.getMonth(), end.getDate());
+      const diffDays = Math.max(1, Math.round(Math.abs(endUtc - startUtc) / 86400000) + 1);
       const opts = { month: 'short', day: 'numeric', year: 'numeric' };
       return `${start.toLocaleDateString('en-US', { month: 'short', day: 'numeric' })} – ${end.toLocaleDateString('en-US', opts)} · ${diffDays} Day${diffDays !== 1 ? 's' : ''}`;
     }
-    if (start && !isNaN(start.getTime())) {
+    if (start) {
       return start.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
     }
   } catch (e) {
@@ -570,7 +582,8 @@ export default function TripHistoryPage({ onMenuOpen }) {
                 const imageUrl = tripPhotos[trip.id] || (trip.cover_image && !trip.cover_image.includes('unsplash.com') ? trip.cover_image : null) || trip.image || resolveAestheticLocationImage(trip.destination);
                 const statusStyle = getTripStatusStyle(trip.status);
                 const dateLabel = formatTripDates(trip.start_date, trip.end_date);
-                const budgetLabel = trip.budget ? `$${Number(trip.budget).toLocaleString()}` : null;
+                const tripCurr = trip.quote_details?.currency || trip.quotes?.[0]?.currency || 'USD';
+                const budgetLabel = trip.budget ? formatCurrencyAmount(trip.budget, tripCurr) : null;
 
                 return (
                   <div

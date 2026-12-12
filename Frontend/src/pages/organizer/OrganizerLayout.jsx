@@ -249,7 +249,7 @@ export function OrgSidebar({ active }) {
                   {user?.name || 'Travel Concierge'}
                 </p>
                 <p style={{ margin: 0, fontSize: '0.7rem', color: t.textMuted, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                  {user?.email || ''}
+                  {user?.email || 'organizer@voyageiq.com'}
                 </p>
                 <div style={{
                   display: 'inline-flex', alignItems: 'center', gap: 4, marginTop: 4,

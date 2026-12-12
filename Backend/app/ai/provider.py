@@ -1,4 +1,5 @@
 import os
+import json
 import time
 import logging
 from typing import List, Dict, Any, Optional
@@ -239,6 +240,47 @@ class GeminiProvider:
         self.temperature = float(os.getenv("AI_TEMPERATURE", "0.7"))
         # 0 = let Gemini use each model's full native output limit (no artificial truncation)
         self.max_tokens = int(os.getenv("AI_MAX_TOKENS", "0"))
+        self.session_usage: Dict[str, int] = {
+            "requests": 0,
+            "prompt_tokens": 0,
+            "output_tokens": 0,
+            "total_tokens": 0,
+        }
+        self.last_probe: Optional[Dict[str, Any]] = None
+
+    def probe_status(self) -> Dict[str, Any]:
+        """Verify Gemini API key and fetch configured model token limits (0 generation tokens)."""
+        if not self.is_configured():
+            return {"ok": False, "error": "GEMINI_API_KEY not configured"}
+        try:
+            url = f"https://generativelanguage.googleapis.com/v1beta/models?key={self.api_key}"
+            with httpx.Client(timeout=10.0) as client:
+                resp = client.get(url)
+            if resp.status_code != 200:
+                self.last_probe = {"ok": False, "error": f"HTTP {resp.status_code}", "checked_at": time.time()}
+                return self.last_probe
+            models_list = resp.json().get("models", [])
+            model_limits = {}
+            configured_names = set(self.registry.models.keys())
+            for pool_models in self.registry.pools.values():
+                configured_names.update(pool_models)
+            for m in models_list:
+                short_name = (m.get("name") or "").replace("models/", "")
+                if short_name in configured_names:
+                    model_limits[short_name] = {
+                        "input_token_limit": m.get("inputTokenLimit"),
+                        "output_token_limit": m.get("outputTokenLimit"),
+                    }
+            self.last_probe = {
+                "ok": True,
+                "available_models_count": len(models_list),
+                "model_limits": model_limits,
+                "checked_at": time.time(),
+            }
+            return self.last_probe
+        except Exception as e:
+            self.last_probe = {"ok": False, "error": self._sanitize(e), "checked_at": time.time()}
+            return self.last_probe
 
     def is_configured(self) -> bool:
         if not self.api_key:
@@ -328,14 +370,17 @@ class GeminiProvider:
 
                 result_text = response.text
                 if require_json:
-                    try:
-                        from app.ai.multi_provider import extract_and_validate_json
-                    except ImportError:
-                        from ai.multi_provider import extract_and_validate_json
+                    from .multi_provider import extract_and_validate_json
                     result_text = extract_and_validate_json(result_text)
 
                 latency = time.time() - start_time
                 self.registry.report_success(current_model, require_json=require_json)
+                self.session_usage["requests"] += 1
+                um = getattr(response, "usage_metadata", None)
+                if um is not None:
+                    self.session_usage["prompt_tokens"] += int(getattr(um, "prompt_token_count", 0) or 0)
+                    self.session_usage["output_tokens"] += int(getattr(um, "candidates_token_count", 0) or 0)
+                    self.session_usage["total_tokens"] += int(getattr(um, "total_token_count", 0) or 0)
                 logger.info(f"task={task_type} model={current_model} attempt={attempts} status=success runtime={latency:.2f}s")
                 return result_text
 
@@ -351,17 +396,11 @@ class GeminiProvider:
 
                 if isinstance(e, APIError):
                     if e.code in [401, 403]:
-                        try:
-                            from app.ai.multi_provider import ProviderAuthError
-                        except ImportError:
-                            from ai.multi_provider import ProviderAuthError
+                        from .multi_provider import ProviderAuthError
                         raise ProviderAuthError(self._sanitize(f"Auth error during generation: {e}")) from e
 
                     if e.code in [400, 422] or (e.code is not None and 400 <= e.code < 500 and e.code not in [404, 429]):
-                        try:
-                            from app.ai.multi_provider import ProviderNonRecoverableError
-                        except ImportError:
-                            from ai.multi_provider import ProviderNonRecoverableError
+                        from .multi_provider import ProviderNonRecoverableError
                         raise ProviderNonRecoverableError(self._sanitize(f"Gemini request failed with permanent error ({e.code}): {e}")) from e
 
                 continue
@@ -387,10 +426,7 @@ class GeminiProvider:
                 raise
 
         if isinstance(last_error, APIError) and (last_error.code in [400, 422] or (last_error.code is not None and 400 <= last_error.code < 500 and last_error.code != 429)):
-            try:
-                from app.ai.multi_provider import ProviderNonRecoverableError
-            except ImportError:
-                from ai.multi_provider import ProviderNonRecoverableError
+            from .multi_provider import ProviderNonRecoverableError
             raise ProviderNonRecoverableError(self._sanitize(f"Gemini request failed with permanent error ({last_error.code}): {last_error}")) from last_error
 
         raise AIProviderError(f"All {min(attempts, max_attempts)} fallback attempts failed for task {task_type}. Last error: {self._sanitize(str(last_error))}")
@@ -418,16 +454,10 @@ class GeminiProvider:
         except (APIError, httpx.TimeoutException, httpx.NetworkError, httpx.ConnectError, TimeoutError, ConnectionError) as e:
             if isinstance(e, APIError):
                 if e.code in [401, 403]:
-                    try:
-                        from app.ai.multi_provider import ProviderAuthError
-                    except ImportError:
-                        from ai.multi_provider import ProviderAuthError
+                    from .multi_provider import ProviderAuthError
                     raise ProviderAuthError(self._sanitize(f"Auth error during streaming on {current_model}: {e}")) from e
                 if e.code in [400, 422] or (e.code is not None and 400 <= e.code < 500 and e.code != 429):
-                    try:
-                        from app.ai.multi_provider import ProviderNonRecoverableError
-                    except ImportError:
-                        from ai.multi_provider import ProviderNonRecoverableError
+                    from .multi_provider import ProviderNonRecoverableError
                     raise ProviderNonRecoverableError(self._sanitize(f"Invalid request ({e.code}) during streaming on {current_model}: {e}")) from e
             raise AIProviderError(self._sanitize(f"Streaming failed on {current_model}: {e}")) from e
 
@@ -476,26 +506,15 @@ class GeminiProvider:
                 raise EmbeddingError(self._sanitize(f"Embedding network failure: {e}")) from e
 
 # Multi-Provider imports and exports
-try:
-    from app.ai.groq_provider import GroqProvider
-    from app.ai.cloudflare_provider import CloudflareWorkersAIProvider
-    from app.ai.multi_provider import (
-        MultiProviderAI,
-        ProviderRecoverableError,
-        ProviderNonRecoverableError,
-        ProviderAuthError,
-        sanitize_secret,
-    )
-except ImportError:
-    from ai.groq_provider import GroqProvider
-    from ai.cloudflare_provider import CloudflareWorkersAIProvider
-    from ai.multi_provider import (
-        MultiProviderAI,
-        ProviderRecoverableError,
-        ProviderNonRecoverableError,
-        ProviderAuthError,
-        sanitize_secret,
-    )
+from .groq_provider import GroqProvider
+from .cloudflare_provider import CloudflareWorkersAIProvider
+from .multi_provider import (
+    MultiProviderAI,
+    ProviderRecoverableError,
+    ProviderNonRecoverableError,
+    ProviderAuthError,
+    sanitize_secret,
+)
 
 gemini_default_provider = GeminiProvider()
 ai_provider = MultiProviderAI(gemini_provider=gemini_default_provider)

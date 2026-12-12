@@ -117,6 +117,17 @@ def create_access_token(user_id: int) -> str:
     return token
 
 
+def create_admin_token(username: str) -> str:
+    """Create a signed JWT token scoped exclusively for the isolated Admin portal."""
+    expire = datetime.now(timezone.utc) + timedelta(hours=12)
+    payload = {
+        "sub": username,
+        "scope": "admin",
+        "exp": expire,
+    }
+    return jwt.encode(payload, SECRET_KEY, algorithm=ALGORITHM)
+
+
 def decode_access_token(token: str) -> dict:
     """
     Decode and validate a JWT access token.

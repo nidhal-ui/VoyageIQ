@@ -42,6 +42,13 @@ class GroqProvider:
         self.last_error: Optional[str] = None
         self.last_failure_at: float = 0.0
         self.last_success_at: float = 0.0
+        self.session_usage: Dict[str, int] = {
+            "requests": 0,
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "total_tokens": 0,
+        }
+        self.last_rate_limits: Optional[Dict[str, Any]] = None
 
         self._load_pools()
 
@@ -81,6 +88,74 @@ class GroqProvider:
                 ["openai/gpt-oss-20b", "qwen/qwen3.8-27b"]
             ),
         }
+
+    def _capture_rate_limit_headers(self, resp: httpx.Response, model: str) -> None:
+        h = resp.headers
+        def _to_int(val):
+            try:
+                return int(val) if val is not None else None
+            except (TypeError, ValueError):
+                return None
+
+        req_limit = _to_int(h.get("x-ratelimit-limit-requests"))
+        req_rem = _to_int(h.get("x-ratelimit-remaining-requests"))
+        tok_limit = _to_int(h.get("x-ratelimit-limit-tokens"))
+        tok_rem = _to_int(h.get("x-ratelimit-remaining-tokens"))
+        if any(v is not None for v in (req_limit, req_rem, tok_limit, tok_rem)):
+            self.last_rate_limits = {
+                "model": model,
+                "limit_requests": req_limit,
+                "remaining_requests": req_rem,
+                "reset_requests": h.get("x-ratelimit-reset-requests"),
+                "limit_tokens": tok_limit,
+                "remaining_tokens": tok_rem,
+                "reset_tokens": h.get("x-ratelimit-reset-tokens"),
+                "updated_at": time.time(),
+            }
+
+    def _capture_telemetry(self, resp: httpx.Response, data: Dict[str, Any], model: str) -> None:
+        self._capture_rate_limit_headers(resp, model)
+        usage = data.get("usage") if isinstance(data, dict) else None
+        self.session_usage["requests"] += 1
+        if isinstance(usage, dict):
+            self.session_usage["prompt_tokens"] += int(usage.get("prompt_tokens") or 0)
+            self.session_usage["completion_tokens"] += int(usage.get("completion_tokens") or 0)
+            self.session_usage["total_tokens"] += int(usage.get("total_tokens") or 0)
+
+    def probe_rate_limits(self) -> Dict[str, Any]:
+        """Make a minimal 1-token Groq call to retrieve real-time x-ratelimit-* headers."""
+        if not self.is_configured():
+            return {"ok": False, "error": "GROQ_API_KEY not configured"}
+        candidates = self.get_candidates("fast") or ["llama-3.1-8b-instant"]
+        model = candidates[0]
+        endpoint = f"{self.base_url}/chat/completions"
+        headers = {
+            "Authorization": f"Bearer {self.api_key}",
+            "Content-Type": "application/json",
+        }
+        payload = {
+            "model": model,
+            "messages": [{"role": "user", "content": "hi"}],
+            "max_tokens": 1,
+            "temperature": 0,
+        }
+        try:
+            with httpx.Client(timeout=min(10.0, self.timeout)) as client:
+                resp = client.post(endpoint, headers=headers, json=payload)
+            data = {}
+            try:
+                data = resp.json()
+            except Exception:
+                pass
+            if resp.status_code == 200:
+                self._capture_telemetry(resp, data, model)
+                return {"ok": True, "rate_limits": self.last_rate_limits}
+            self._capture_rate_limit_headers(resp, model)
+            if resp.status_code == 429:
+                return {"ok": False, "error": "Rate limit reached (429)", "rate_limits": self.last_rate_limits}
+            return {"ok": False, "error": f"HTTP {resp.status_code}"}
+        except Exception as e:
+            return {"ok": False, "error": self._sanitize(e)}
 
     def is_configured(self) -> bool:
         if not self.api_key:
@@ -130,20 +205,12 @@ class GroqProvider:
         task_type: str = "heavy",
         response_format: Optional[str] = None
     ) -> str:
-        try:
-            from app.ai.multi_provider import (
-                ProviderRecoverableError,
-                ProviderNonRecoverableError,
-                ProviderAuthError,
-                extract_and_validate_json
-            )
-        except ImportError:
-            from ai.multi_provider import (
-                ProviderRecoverableError,
-                ProviderNonRecoverableError,
-                ProviderAuthError,
-                extract_and_validate_json
-            )
+        from .multi_provider import (
+            ProviderRecoverableError,
+            ProviderNonRecoverableError,
+            ProviderAuthError,
+            extract_and_validate_json
+        )
 
         if not self.is_configured():
             raise ProviderAuthError("Groq provider is not configured. Missing valid GROQ_API_KEY.")
@@ -230,11 +297,13 @@ class GroqProvider:
 
                     self.cooldown_until = 0.0
                     self.last_success_at = time.time()
+                    self._capture_telemetry(resp, data, current_model)
                     latency = time.time() - start_time
                     logger.info(f"provider=groq task={task_type} model={current_model} status=success runtime={latency:.2f}s")
                     return content.strip()
 
                 # Handle HTTP error statuses
+                self._capture_rate_limit_headers(resp, current_model)
                 status_code = resp.status_code
                 err_text = self._sanitize(resp.text)
 
@@ -324,18 +393,11 @@ class GroqProvider:
         messages: List[Dict[str, str]],
         task_type: str = "heavy"
     ):
-        try:
-            from app.ai.multi_provider import (
-                ProviderAuthError,
-                ProviderNonRecoverableError,
-                ProviderRecoverableError
-            )
-        except ImportError:
-            from ai.multi_provider import (
-                ProviderAuthError,
-                ProviderNonRecoverableError,
-                ProviderRecoverableError
-            )
+        from .multi_provider import (
+            ProviderAuthError,
+            ProviderNonRecoverableError,
+            ProviderRecoverableError
+        )
 
         if not self.is_configured():
             raise ProviderAuthError("Groq provider is not configured.")

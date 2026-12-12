@@ -5,12 +5,14 @@ import models
 logger = logging.getLogger(__name__)
 
 class PersonalizationContext:
-    def __init__(self, agent_id: int, client_id: int = None, context_str: str = "", highly_rated_destinations: list = None, past_destinations: list = None):
+    def __init__(self, agent_id: int, client_id: int = None, context_str: str = "", highly_rated_destinations: list = None, past_destinations: list = None, home_location: str = None, home_currency: str = None):
         self.agent_id = agent_id
         self.client_id = client_id
         self.context_str = context_str
         self.highly_rated_destinations = highly_rated_destinations or []
         self.past_destinations = past_destinations or []
+        self.home_location = home_location
+        self.home_currency = home_currency
 
 class PersonalizationService:
     """
@@ -29,11 +31,17 @@ class PersonalizationService:
             models.AgentPreference.agent_id == agent_id
         ).first()
 
+        home_loc = None
+        home_curr = None
         if preferences:
             parts = []
             if preferences.travel_style: parts.append(f"Style: {preferences.travel_style}")
             if preferences.preferred_activities: parts.append(f"Activities: {preferences.preferred_activities}")
             if preferences.preferred_destination_types: parts.append(f"Destinations: {preferences.preferred_destination_types}")
+            if getattr(preferences, "home_location", None):
+                home_loc = preferences.home_location
+                home_curr = getattr(preferences, "home_currency", None)
+                parts.append(f"Home Location: {home_loc}")
             if parts:
                 context_parts.append("Agent Baseline Preferences: " + ", ".join(parts))
 
@@ -71,7 +79,9 @@ class PersonalizationService:
             client_id=client_id,
             context_str=context_str,
             highly_rated_destinations=highly_rated,
-            past_destinations=past_dests
+            past_destinations=past_dests,
+            home_location=home_loc,
+            home_currency=home_curr,
         )
 
 personalization_service = PersonalizationService()

@@ -10,6 +10,7 @@ All write operations (create / update / delete) commit and refresh within
 the function so that callers receive fully-hydrated ORM objects.
 """
 
+import json
 import logging
 from datetime import datetime
 from typing import Optional
@@ -312,7 +313,27 @@ def upsert_preference(
 
     update_data = data.model_dump(exclude_none=True)
     for field, value in update_data.items():
+        if field in ("home_location", "home_currency"):
+            continue
         setattr(pref, field, value)
+
+    if "home_location" in data.model_fields_set:
+        raw_loc = (data.home_location or "").strip() if data.home_location else ""
+        if not raw_loc:
+            pref.home_location = None
+            pref.home_currency = None
+        else:
+            from services.location_currency import infer_currency_from_location
+            canonical_loc, inferred_curr = infer_currency_from_location(raw_loc, resolve_with_places=True)
+            pref.home_location = canonical_loc or raw_loc
+            explicit_curr = data.home_currency.strip().upper() if data.home_currency else None
+            # Let backend Places-resolved country currency override a generic USD fallback
+            if inferred_curr and inferred_curr != "USD":
+                pref.home_currency = inferred_curr
+            else:
+                pref.home_currency = explicit_curr or inferred_curr
+    elif "home_currency" in data.model_fields_set:
+        pref.home_currency = data.home_currency.strip().upper() if data.home_currency else None
 
     _db_commit(db, "upsert_preference")
     db.refresh(pref)
@@ -449,6 +470,8 @@ def create_trip(
         status=data.status,
         is_public=data.is_public if data.is_public is not None else True,
         cover_image=data.cover_image,
+        selected_stay=json.dumps(data.selected_stay) if data.selected_stay is not None else None,
+        quote_details=json.dumps(data.quote_details) if data.quote_details is not None else None,
     )
     db.add(trip)
     _db_commit(db, "create_trip")
@@ -579,7 +602,19 @@ def update_trip(
         validate_trip_transition(trip.status, update_data["status"])
 
     for field, value in update_data.items():
-        setattr(trip, field, value)
+        if field in ("selected_stay", "quote_details") and isinstance(value, dict):
+            setattr(trip, field, json.dumps(value))
+        else:
+            setattr(trip, field, value)
+
+    if "selected_stay" in data.model_fields_set and data.selected_stay is None:
+        trip.selected_stay = None
+
+    if trip.start_date and trip.end_date and trip.end_date < trip.start_date:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="End date cannot be earlier than start date.",
+        )
 
     _db_commit(db, "update_trip")
     db.refresh(trip)

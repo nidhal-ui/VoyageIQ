@@ -10,7 +10,7 @@ from __future__ import annotations
 from datetime import date, datetime
 from typing import Optional
 
-from pydantic import BaseModel, EmailStr, Field
+from pydantic import BaseModel, EmailStr, Field, field_validator, model_validator
 
 
 
@@ -110,6 +110,7 @@ class UserOut(BaseModel):
     id: int
     name: str
     email: str
+    role: str = "traveler"
     created_at: datetime
 
     model_config = {"from_attributes": True}
@@ -185,6 +186,8 @@ class PreferenceCreate(BaseModel):
     preferred_activities: Optional[str] = None
     preferred_destination_types: Optional[str] = None
     travel_style: Optional[str] = None
+    home_location: Optional[str] = None
+    home_currency: Optional[str] = None
 
 
 class PreferenceUpdate(BaseModel):
@@ -209,6 +212,8 @@ class PreferenceUpdate(BaseModel):
     preferred_activities: Optional[str] = None
     preferred_destination_types: Optional[str] = None
     travel_style: Optional[str] = None
+    home_location: Optional[str] = None
+    home_currency: Optional[str] = None
 
 
 class PreferenceOut(BaseModel):
@@ -237,6 +242,8 @@ class PreferenceOut(BaseModel):
     preferred_activities: Optional[str] = None
     preferred_destination_types: Optional[str] = None
     travel_style: Optional[str] = None
+    home_location: Optional[str] = None
+    home_currency: Optional[str] = None
 
     model_config = {"from_attributes": True}
 
@@ -310,6 +317,20 @@ class TripCreate(BaseModel):
     status: str = "draft"
     is_public: Optional[bool] = True
     cover_image: Optional[str] = None
+    selected_stay: Optional[dict] = None
+    quote_details: Optional[dict] = None
+    client_today: Optional[date] = None
+
+    @model_validator(mode="after")
+    def validate_dates(self):
+        if self.start_date and self.end_date and self.end_date < self.start_date:
+            raise ValueError("End date cannot be earlier than start date.")
+        if self.start_date and self.status not in ("completed", "past"):
+            from ai.date_utils import resolve_reference_today
+            ref_today = resolve_reference_today(self.client_today)
+            if self.start_date < ref_today:
+                raise ValueError("Start date cannot be in the past for an upcoming or planned trip.")
+        return self
 
 
 class TripUpdate(BaseModel):
@@ -339,6 +360,14 @@ class TripUpdate(BaseModel):
     status: Optional[str] = None
     is_public: Optional[bool] = None
     cover_image: Optional[str] = None
+    selected_stay: Optional[dict] = None
+    quote_details: Optional[dict] = None
+
+    @model_validator(mode="after")
+    def validate_dates(self):
+        if self.start_date and self.end_date and self.end_date < self.start_date:
+            raise ValueError("End date cannot be earlier than start date.")
+        return self
 
 
 class TripOut(BaseModel):
@@ -379,7 +408,23 @@ class TripOut(BaseModel):
     status: str
     is_public: Optional[bool] = True
     cover_image: Optional[str] = None
+    selected_stay: Optional[dict] = None
+    quote_details: Optional[dict] = None
     quotes: list[QuoteOut] = Field(default_factory=list)
+
+    @field_validator("selected_stay", "quote_details", mode="before")
+    @classmethod
+    def _parse_json_dict(cls, v):
+        if v is None or isinstance(v, dict):
+            return v
+        if isinstance(v, str):
+            import json
+            try:
+                parsed = json.loads(v)
+                return parsed if isinstance(parsed, dict) else None
+            except Exception:
+                return None
+        return None
 
     model_config = {"from_attributes": True}
 
@@ -397,6 +442,7 @@ class CommunityPlanOut(BaseModel):
     destination: str
     duration_days: int
     budget: Optional[int] = None
+    currency: str = "USD"
     status: str
     traveler_name: str
     is_mine: bool = False
@@ -712,6 +758,9 @@ class RankedCandidatePlace(CandidatePlace):
     voyageiq_review_count: Optional[int] = 0
     voyageiq_sample_review: Optional[str] = None
     match_reasons: Optional[list[str]] = None
+    seasonal_badge: Optional[str] = None
+    seasonal_suitability: Optional[str] = None
+    seasonal_advisory: Optional[str] = None
 
 
 class RecommendationResponse(BaseModel):
@@ -735,6 +784,10 @@ class RecommendationResponse(BaseModel):
     count: int
     collaborative_insights: Optional[dict] = None
     community_reviews_count: Optional[int] = 0
+    user_home_location: Optional[str] = None
+    user_home_currency: Optional[str] = None
+    target_month: Optional[int] = None
+    target_month_label: Optional[str] = None
 
 
 # ===========================================================================
@@ -757,6 +810,8 @@ class PlannerExtractResponse(BaseModel):
     duration_days: Optional[int] = None
     time_window: Optional[str] = None
     start_date: Optional[str] = None
+    end_date: Optional[str] = None
+    date_error: Optional[str] = None
     travel_month: Optional[str] = None
     travel_season: Optional[str] = None
     trip_type: Optional[str] = None
@@ -804,6 +859,35 @@ class DestinationResolveResponse(BaseModel):
     is_typo: bool = False
     confidence: float = 0.0
     original_query: str = ""
+
+
+class PlannerEvaluateRequest(BaseModel):
+    """
+    Payload for the Planner Requirement Readiness & Validation Agent.
+    """
+    user_message: str
+    current_state: dict = Field(default_factory=dict)
+    pending_step: Optional[str] = None
+    pending_destination_options: list[str] = Field(default_factory=list)
+    chat_history: list[dict] = Field(default_factory=list)
+    client_today: Optional[str] = None
+    home_location: Optional[str] = None
+    home_currency: Optional[str] = None
+
+
+class PlannerEvaluateResponse(BaseModel):
+    """
+    Structured decision from the Requirement Readiness & Validation Agent.
+    """
+    status: str  # needs_input | needs_confirmation | validation_error | rag_answer | ready
+    ready_to_plan: bool = False
+    next_step: Optional[str] = None
+    assistant_message: str
+    options: list[str] = Field(default_factory=list)
+    show_date_picker: bool = False
+    show_budget_input: bool = False
+    updated_state: dict = Field(default_factory=dict)
+    validation_errors: list[str] = Field(default_factory=list)
 
 
 # ===========================================================================
@@ -865,6 +949,8 @@ class ChatbotResponse(BaseModel):
     destination: str
     retrieved_chunks: list[RetrievedChunkInfo] = Field(default_factory=list)
     clear_selected_stay: Optional[bool] = None
+    enable_stays: Optional[bool] = None
+    selected_hotel_name: Optional[str] = None
     updated_itinerary: Optional[list[dict]] = None
     food_spots: Optional[dict] = None
     updated_map_data: Optional[dict] = None
@@ -881,8 +967,12 @@ class PlanTripRequest(BaseModel):
     prompt: str
     group_size: int = 1
     markup_percentage: float = 10.0
+    start_date: Optional[str] = None
     client_id: Optional[int] = None
     trip_id: Optional[int] = None
+    client_today: Optional[str] = None
+    home_location: Optional[str] = None
+    home_currency: Optional[str] = None
 
 
 class DayItinerary(BaseModel):
@@ -890,6 +980,7 @@ class DayItinerary(BaseModel):
     A single day's plan in the final itinerary.
     """
     day: int
+    date: Optional[str] = None
     title: str
     activities: list[str]
     locations: list[str] = Field(default_factory=list)
@@ -902,6 +993,8 @@ class ValidationResult(BaseModel):
     violations: list[str] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
     checked_constraints: list[str] = Field(default_factory=list)
+    grounding_score: Optional[float] = None
+    constraint_summary: dict = Field(default_factory=dict)
 
 
 class PlanTripResponse(BaseModel):
@@ -919,6 +1012,7 @@ class PlanTripResponse(BaseModel):
     final_version_number: Optional[int] = None
     hotel_options: list[dict] = Field(default_factory=list)
     weather_summary: Optional[dict] = None
+    seasonal_info: Optional[dict] = None
     destination_overview: Optional[str] = ""
     needs_stay: Optional[bool] = None
     food_spots: Optional[dict] = None

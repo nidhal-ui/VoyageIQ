@@ -1,11 +1,100 @@
 import React, { useState, useRef, useEffect } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { Logo, Hamburger, Spinner, ErrorBanner, BottomLeftRoutes } from '../components/NavElements';
-import { planTrip, chatWithPlanner, extractPreferences, resolveDestination, resolveAestheticLocationImage, getDestinationDocument, fetchPlacePhoto } from '../services/plannerService';
+import { planTrip, chatWithPlanner, resolveDestination, evaluatePlannerTurn, resolveAestheticLocationImage, getDestinationDocument, fetchPlacePhoto } from '../services/plannerService';
 import { tripsApi, itinerariesApi, clientsApi } from '../services/organizerService';
 import { useAuth } from '../context/AuthContext';
 import TripMapView from '../components/TripMapView';
 import TripBudgetBreakdown from '../components/TripBudgetBreakdown';
+import { formatCurrencyAmount, SUPPORTED_CURRENCY_OPTIONS } from '../utils/locationCurrency';
+
+/* ── Strict Travel Date Validation Helper ───────────────────────────────── */
+function getTodayIso() {
+  const now = new Date();
+  const y = now.getFullYear();
+  const m = String(now.getMonth() + 1).padStart(2, '0');
+  const d = String(now.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+function validateTravelDateInput(raw) {
+  if (!raw || !String(raw).trim()) return { iso: null, error: null };
+  const text = String(raw).trim();
+  const lower = text.toLowerCase();
+  const now = new Date();
+  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  const maxDate = new Date(today.getTime() + 730 * 86400000);
+
+  const toIso = (dt) => `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, '0')}-${String(dt.getDate()).padStart(2, '0')}`;
+  const checkBounds = (dt) => {
+    if (dt < today) return { iso: null, error: `Travel date (${toIso(dt)}) cannot be in the past. Please choose today or a future date.` };
+    if (dt > maxDate) return { iso: null, error: `Travel date (${toIso(dt)}) is too far in the future. Please pick a date within 2 years.` };
+    return { iso: toIso(dt), error: null };
+  };
+
+  if (/^today$/i.test(lower)) return checkBounds(today);
+  if (/^yesterday$/i.test(lower)) return checkBounds(new Date(today.getFullYear(), today.getMonth(), today.getDate() - 1));
+  if (/^last\s+week$/i.test(lower)) return checkBounds(new Date(today.getFullYear(), today.getMonth(), today.getDate() - 7));
+  if (/^last\s+month$/i.test(lower)) return checkBounds(new Date(today.getFullYear(), today.getMonth(), today.getDate() - 30));
+  if (/^last\s+year$/i.test(lower)) return checkBounds(new Date(today.getFullYear(), today.getMonth(), today.getDate() - 365));
+  if (/^(tomorrow|tmrw)$/i.test(lower)) return checkBounds(new Date(today.getFullYear(), today.getMonth(), today.getDate() + 1));
+  if (/^(this\s+)?weekend$/i.test(lower)) {
+    const daysUntilSat = (5 - ((today.getDay() + 6) % 7) + 7) % 7 || 7;
+    return checkBounds(new Date(today.getFullYear(), today.getMonth(), today.getDate() + daysUntilSat));
+  }
+  if (/^next\s+week$/i.test(lower)) return checkBounds(new Date(today.getFullYear(), today.getMonth(), today.getDate() + 7));
+  if (/^next\s+month$/i.test(lower)) return checkBounds(new Date(today.getFullYear(), today.getMonth(), today.getDate() + 30));
+
+  const isoM = text.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})$/);
+  if (isoM) {
+    const y = parseInt(isoM[1], 10), m = parseInt(isoM[2], 10), d = parseInt(isoM[3], 10);
+    const dt = new Date(y, m - 1, d);
+    if (dt.getFullYear() !== y || dt.getMonth() !== m - 1 || dt.getDate() !== d) {
+      return { iso: null, error: `'${text}' is not a valid calendar date. Please enter a real date.` };
+    }
+    return checkBounds(dt);
+  }
+
+  const dmyM = text.match(/^(\d{1,2})[-/](\d{1,2})[-/](\d{4})$/);
+  if (dmyM) {
+    const first = parseInt(dmyM[1], 10), second = parseInt(dmyM[2], 10), y = parseInt(dmyM[3], 10);
+    let m = second, d = first;
+    if (first >= 1 && first <= 12 && second >= 13 && second <= 31) {
+      m = first;
+      d = second;
+    }
+    const dt = new Date(y, m - 1, d);
+    if (dt.getFullYear() !== y || dt.getMonth() !== m - 1 || dt.getDate() !== d) {
+      return { iso: null, error: `'${text}' is not a valid calendar date. Please enter a real date.` };
+    }
+    return checkBounds(dt);
+  }
+
+  const MONTHS = { jan:0,january:0,feb:1,february:1,mar:2,march:2,apr:3,april:3,may:4,jun:5,june:5,jul:6,july:6,aug:7,august:7,sep:8,sept:8,september:8,oct:9,october:9,nov:10,november:10,dec:11,december:11 };
+  const mdyTxt = text.match(/^([a-zA-Z]+)\s+(\d{1,2})(?:st|nd|rd|th)?(?:,?\s*(\d{4}))?$/);
+  if (mdyTxt && MONTHS[mdyTxt[1].toLowerCase()] !== undefined) {
+    const m = MONTHS[mdyTxt[1].toLowerCase()];
+    const d = parseInt(mdyTxt[2], 10);
+    let y = mdyTxt[3] ? parseInt(mdyTxt[3], 10) : today.getFullYear();
+    let dt = new Date(y, m, d);
+    if (dt.getMonth() !== m || dt.getDate() !== d) return { iso: null, error: `'${text}' is not a valid calendar date.` };
+    if (!mdyTxt[3] && dt < today) dt = new Date(y + 1, m, d);
+    return checkBounds(dt);
+  }
+
+  const dmyTxt = text.match(/^(\d{1,2})(?:st|nd|rd|th)?\s+([a-zA-Z]+)(?:,?\s*(\d{4}))?$/);
+  if (dmyTxt && MONTHS[dmyTxt[2].toLowerCase()] !== undefined) {
+    const d = parseInt(dmyTxt[1], 10);
+    const m = MONTHS[dmyTxt[2].toLowerCase()];
+    let y = dmyTxt[3] ? parseInt(dmyTxt[3], 10) : today.getFullYear();
+    let dt = new Date(y, m, d);
+    if (dt.getMonth() !== m || dt.getDate() !== d) return { iso: null, error: `'${text}' is not a valid calendar date.` };
+    if (!dmyTxt[3] && dt < today) dt = new Date(y + 1, m, d);
+    return checkBounds(dt);
+  }
+
+  return { iso: null, error: `Invalid date '${text}'. Please choose a valid date (e.g., ${toIso(today)} or DD/MM/YYYY).` };
+}
 
 /* ── Itinerary display components ───────────────────────────────────────── */
 
@@ -601,15 +690,7 @@ function DayCard({ day, destination, recommendations, onUpdateDay, onRegenerateD
 
 function formatCurrency(amount, currencyCode = 'USD') {
   if (amount == null || isNaN(amount)) return '—';
-  const code = (currencyCode || 'USD').toUpperCase();
-  let symbol = '$';
-  if (code === 'INR') symbol = '₹';
-  else if (code === 'EUR') symbol = '€';
-  else if (code === 'GBP') symbol = '£';
-  else if (code === 'JPY') symbol = '¥';
-  else if (code === 'AED') symbol = 'AED ';
-
-  return `${symbol}${Number(amount).toLocaleString()}`;
+  return formatCurrencyAmount(amount, currencyCode || 'USD');
 }
 
 const THEMATIC_PALETTES = [
@@ -646,7 +727,7 @@ const THEMATIC_PALETTES = [
       `Chef-inspired morning tour of local markets discovering authentic ingredients`,
       `Interactive tasting masterclass with regional culinary masters`,
       recs[0] ? `Afternoon leisurely exploration near ${recs[0]}` : `Stroll through vibrant food streets and landmark bakeries`,
-      `Multi-course bespoke dinner at a renowned local restaurant`
+      `Multi-course dinner at a renowned local restaurant`
     ]
   },
   {
@@ -679,6 +760,10 @@ function ItineraryPanel({ plan, setPlan, onReset, onSave, onMenuOpen, shareWithC
     const defaultSel = plan.hotel_options?.find(h => h.selected);
     return defaultSel ? defaultSel.id : null;
   });
+  useEffect(() => {
+    const defaultSel = plan.hotel_options?.find(h => h.selected);
+    setSelectedHotelId(defaultSel ? defaultSel.id : null);
+  }, [plan.hotel_options]);
   const [transportTier, setTransportTier] = useState('chauffeur'); // 'chauffeur' | 'standard'
 
   const destination = plan.extracted_requirements?.destination || 'Your Destination';
@@ -1287,6 +1372,80 @@ function ItineraryPanel({ plan, setPlan, onReset, onSave, onMenuOpen, shareWithC
               </div>
             )}
 
+            {/* Seasonal Timing & Conditions Advisory Card */}
+            {plan.seasonal_info && (
+              <div style={{
+                backgroundColor: plan.seasonal_info.suitability === 'peak'
+                  ? 'rgba(16,185,129,0.08)'
+                  : (plan.seasonal_info.suitability === 'caution' || plan.seasonal_info.suitability === 'off_season')
+                    ? 'rgba(217,119,6,0.09)'
+                    : '#FFFFFF',
+                borderRadius: 16,
+                padding: '15px 18px',
+                border: plan.seasonal_info.suitability === 'peak'
+                  ? '1px solid rgba(16,185,129,0.24)'
+                  : (plan.seasonal_info.suitability === 'caution' || plan.seasonal_info.suitability === 'off_season')
+                    ? '1px solid rgba(217,119,6,0.28)'
+                    : '1px solid rgba(13,20,27,0.08)',
+              }}>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, marginBottom: 6, flexWrap: 'wrap' }}>
+                  <span style={{ fontSize: '0.74rem', fontWeight: 700, color: '#0D141B', textTransform: 'uppercase', letterSpacing: '0.04em' }}>
+                    Seasonal Fit · {plan.seasonal_info.season_label}
+                  </span>
+                  <span style={{
+                    fontSize: '0.7rem', fontWeight: 700, padding: '3px 10px', borderRadius: 9999,
+                    backgroundColor: '#0D141B', color: '#F2EBE4',
+                  }}>
+                    {plan.seasonal_info.seasonal_badge}
+                  </span>
+                </div>
+                <p style={{ margin: 0, fontSize: '0.78rem', color: '#374151', lineHeight: 1.5 }}>
+                  {plan.seasonal_info.advisory}
+                </p>
+              </div>
+            )}
+
+            {/* Multi-Constraint RAG Evaluation & Grounding Audit */}
+            {plan.validation && (
+              <div style={{
+                backgroundColor: '#FFFFFF', borderRadius: 16, padding: '16px 20px',
+                border: '1px solid rgba(13,20,27,0.08)', boxShadow: '0 2px 10px rgba(13,20,27,0.03)',
+              }}>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap', marginBottom: 8 }}>
+                  <span style={{ fontSize: '0.74rem', fontWeight: 700, color: '#0D141B', textTransform: 'uppercase', letterSpacing: '0.04em' }}>
+                    Plan Verification & Grounding
+                  </span>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                    <span style={{
+                      fontSize: '0.68rem', fontWeight: 700, padding: '3px 9px', borderRadius: 9999,
+                      backgroundColor: 'rgba(16,185,129,0.12)', color: '#065F46',
+                    }}>
+                      {plan.validation.checked_constraints?.length || 0} Constraints Verified
+                    </span>
+                    {plan.validation.grounding_score != null && (
+                      <span style={{
+                        fontSize: '0.68rem', fontWeight: 700, padding: '3px 9px', borderRadius: 9999,
+                        backgroundColor: 'rgba(196,161,91,0.18)', color: '#854D0E',
+                      }}>
+                        {Math.round(plan.validation.grounding_score * 100)}% Place Grounding
+                      </span>
+                    )}
+                  </div>
+                </div>
+                {plan.validation.warnings?.length > 0 ? (
+                  <ul style={{ margin: '6px 0 0', paddingLeft: 18, fontSize: '0.75rem', color: '#4B5563', lineHeight: 1.55 }}>
+                    {plan.validation.warnings.slice(0, 4).map((w, idx) => (
+                      <li key={idx}>{w}</li>
+                    ))}
+                  </ul>
+                ) : (
+                  <p style={{ margin: 0, fontSize: '0.76rem', color: '#065F46' }}>
+                    All itinerary stops, timing windows, budget targets, and seasonal checks passed cleanly.
+                  </p>
+                )}
+              </div>
+            )}
+
             {/* Destination Overview */}
             {plan.destination_overview && (
               <div style={{
@@ -1346,6 +1505,7 @@ function ItineraryPanel({ plan, setPlan, onReset, onSave, onMenuOpen, shareWithC
                 </p>
                 {[
                   ['Destination', plan.extracted_requirements.destination],
+                  ['Travel Dates', plan.extracted_requirements.start_date ? `${plan.extracted_requirements.start_date}${plan.extracted_requirements.end_date ? ` → ${plan.extracted_requirements.end_date}` : ''}` : null],
                   ['Duration', `${duration} ${duration === 1 ? 'day' : 'days'} (${nights} nights)`],
                   ['Group size', `${groupSize} ${groupSize === 1 ? 'traveler' : 'travelers'}`],
                   ['Travel style', travelStyle || 'Curated Atelier Discovery'],
@@ -1461,7 +1621,7 @@ export default function PlannerPage({ onMenuOpen }) {
       return [
         {
           role: 'ai',
-          text: `Welcome to VoyageIQ. Planning a bespoke journey to **${destinationParam}**! Tell me more about your trip — how many days, target budget, group size, or what kind of experience you're looking for.`,
+          text: `Welcome to VoyageIQ. Planning a custom trip to **${destinationParam}**! Tell me more about your trip — how many days, target travel dates, group size, and your target budget.`,
         },
       ];
     }
@@ -1477,6 +1637,12 @@ export default function PlannerPage({ onMenuOpen }) {
   const [plan, setPlan]       = useState(null);
   const [shareWithCommunity, setShareWithCommunity] = useState(true);
   const [pendingSuggestion, setPendingSuggestion] = useState(null);
+  const [pendingAgentStep, setPendingAgentStep] = useState(null);
+  const [pendingDestOptions, setPendingDestOptions] = useState([]);
+  const [customDateInput, setCustomDateInput] = useState('');
+  const [customBudgetAmount, setCustomBudgetAmount] = useState('');
+  const [customBudgetCurrency, setCustomBudgetCurrency] = useState('');
+  const answeredMsgIdsRef = useRef(new Set());
   const chatRef = useRef(null);
 
   // Load saved trip back into full Planner workspace when ?trip_id=... is opened
@@ -1504,35 +1670,65 @@ export default function PlannerPage({ onMenuOpen }) {
           locations: [],
         }));
 
-        const hotels = (doc?.hotels || []).slice(0, 4).map((h, i) => ({
-          id: `hotel-${i + 1}`,
-          name: h.name,
-          rating: h.rating || 4.5,
-          reviews_count: h.user_rating_count || 120,
-          address: h.address || tripData.destination,
-          description: h.description || `Comfortable stay in ${tripData.destination}`,
-          price_per_night: Math.round((tripData.budget || 2000) / Math.max(sortedDays.length, 1) * 0.4),
-          image: h.image || 'https://images.unsplash.com/photo-1566073771259-6a8506099945?q=80&w=800&auto=format&fit=crop',
-          selected: false,
-        }));
+        const savedStay = tripData.selected_stay || null;
+        const durationDays = sortedDays.length || 1;
+        const fallbackPerNight = Math.round((tripData.budget || 2000) / Math.max(durationDays, 1) * 0.4);
+        let hotels = (doc?.hotels || []).slice(0, 4).map((h, i) => {
+          const baseHotel = {
+            id: h.id || `hotel-${i + 1}`,
+            name: h.name,
+            rating: h.rating || 4.5,
+            reviews_count: h.user_rating_count || 120,
+            address: h.address || tripData.destination,
+            description: h.description || `Comfortable stay in ${tripData.destination}`,
+            price_per_night: h.price_per_night || fallbackPerNight,
+            image: h.image || 'https://images.unsplash.com/photo-1566073771259-6a8506099945?q=80&w=800&auto=format&fit=crop',
+            vibe: h.vibe,
+            lat: h.lat,
+            lng: h.lng,
+            selected: false,
+          };
+          const matchesSaved = savedStay && (
+            (savedStay.id && baseHotel.id === savedStay.id) ||
+            (savedStay.name && baseHotel.name?.toLowerCase() === savedStay.name.toLowerCase())
+          );
+          if (matchesSaved) {
+            return { ...baseHotel, ...savedStay, selected: true };
+          }
+          return baseHotel;
+        });
+        if (savedStay && !hotels.some((h) => h.selected)) {
+          hotels = [{ id: savedStay.id || 'hotel-saved', ...savedStay, selected: true }, ...hotels];
+        }
 
         const baseCost = tripData.budget || 0;
         const w0 = doc?.weather?.[0];
+        const savedQuote = tripData.quote_details && typeof tripData.quote_details === 'object' ? tripData.quote_details : null;
+        const nights = Math.max(durationDays - 1, 1);
+        const accomEstimate = savedStay ? (savedStay.price_per_night || 0) * nights : 0;
+        const fallbackBaseCost = savedStay && accomEstimate > 0 ? Math.max(baseCost, accomEstimate) : baseCost;
+        const loadedCurrency = savedQuote?.currency || 'USD';
 
         setAccumulatedReqs({
           destination: tripData.destination,
-          duration_days: sortedDays.length || 1,
+          duration_days: durationDays,
+          start_date: tripData.start_date || null,
+          end_date: tripData.end_date || null,
           budget_amount: baseCost,
-          budget_currency: 'USD',
+          budget_currency: loadedCurrency,
           group_size: 1,
+          travel_style: 'Balanced mix',
+          needs_stay: Boolean(savedStay),
         });
         setShareWithCommunity(tripData.is_public !== false);
         setPlan({
           extracted_requirements: {
             destination: tripData.destination,
-            duration_days: sortedDays.length || 1,
+            duration_days: durationDays,
+            start_date: tripData.start_date || null,
+            end_date: tripData.end_date || null,
             budget_amount: baseCost,
-            budget_currency: 'USD',
+            budget_currency: loadedCurrency,
             group_size: 1,
             travel_style: 'Balanced',
           },
@@ -1554,19 +1750,29 @@ export default function PlannerPage({ onMenuOpen }) {
             food_spots: (doc.restaurants || []).slice(0, 12).map((r) => ({ ...r, category: 'food' })),
             hotels: (doc.hotels || []).slice(0, 4).map((h) => ({ ...h, category: 'stay' })),
           } : null,
-          quote: {
-            currency: 'USD',
+          quote: savedQuote || {
+            currency: loadedCurrency,
             total_client_price: baseCost,
             total_price: baseCost,
             base_cost: baseCost,
             base_costs: {
-              accommodation: 0,
-              dining: Math.round(baseCost * 0.35),
-              transport: Math.round(baseCost * 0.35),
-              activities: Math.round(baseCost * 0.30),
+              accommodation: accomEstimate,
+              dining: Math.round(Math.max(0, fallbackBaseCost - accomEstimate) * 0.35),
+              transport: Math.round(Math.max(0, fallbackBaseCost - accomEstimate) * 0.35),
+              activities: Math.round(Math.max(0, fallbackBaseCost - accomEstimate) * 0.30),
               total_base: baseCost,
             },
             commission: { markup_percentage: 0, amount: 0 },
+            itemized_breakdown: {
+              accommodation: savedStay
+                ? {
+                    label: `Stay: ${savedStay.name}`,
+                    nights,
+                    rate_per_night: savedStay.price_per_night || 0,
+                    subtotal: accomEstimate,
+                  }
+                : { label: 'No overnight stay selected', nights: 0, rate_per_night: 0, subtotal: 0 },
+            },
           },
         });
         setMessages([
@@ -1600,12 +1806,21 @@ export default function PlannerPage({ onMenuOpen }) {
         }
       }
 
-      // Create Trip
+      // Create Trip using validated start_date (or today if missing), DST-safe calendar math
       const duration = plan.extracted_requirements?.duration_days || plan.itinerary?.length || 1;
-      const startDate = new Date();
-      const endDate = new Date(startDate.getTime() + (duration * 86400000));
+      const rawStart = plan.extracted_requirements?.start_date || accumulatedReqs.start_date;
+      const startDate = rawStart ? new Date(`${rawStart}T00:00:00`) : new Date();
+      const endDate = new Date(startDate.getFullYear(), startDate.getMonth(), startDate.getDate() + Math.max(0, duration - 1));
+      const toYmd = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+      const startYmd = toYmd(startDate);
+      const endYmd = toYmd(endDate);
       const tripBudget = plan.quote?.total_client_price || plan.quote?.total_price || plan.extracted_requirements?.budget_amount || 0;
       const destName = plan.extracted_requirements?.destination || 'New Trip';
+      const selectedStay = (plan.hotel_options || []).find((h) => h.selected) || null;
+      const resolvedQuoteCurrency = plan.quote?.currency || plan.extracted_requirements?.budget_currency || 'USD';
+      const quoteDetails = plan.quote
+        ? { ...plan.quote, currency: plan.quote.currency || resolvedQuoteCurrency }
+        : (resolvedQuoteCurrency !== 'USD' ? { currency: resolvedQuoteCurrency } : null);
       let coverImg = plan.cover_image && !plan.cover_image.includes('unsplash.com') ? plan.cover_image : null;
       if (!coverImg && destName !== 'New Trip') {
         coverImg = await fetchPlacePhoto(destName).catch(() => null);
@@ -1614,8 +1829,12 @@ export default function PlannerPage({ onMenuOpen }) {
       if (editingTripId) {
         await tripsApi.update(editingTripId, {
           destination: destName,
+          start_date: startYmd,
+          end_date: endYmd,
           budget: Math.round(tripBudget),
           is_public: shareWithCommunity,
+          selected_stay: selectedStay,
+          quote_details: quoteDetails,
           ...(coverImg ? { cover_image: coverImg } : {}),
         });
         if (plan.itinerary) {
@@ -1643,11 +1862,14 @@ export default function PlannerPage({ onMenuOpen }) {
       const newTrip = await tripsApi.create({
         client_id: parseInt(finalClientId, 10),
         destination: destName,
-        start_date: startDate.toISOString().split('T')[0],
-        end_date: endDate.toISOString().split('T')[0],
+        start_date: startYmd,
+        end_date: endYmd,
         budget: Math.round(tripBudget),
         status: isConciergeRequest ? 'in_review' : 'planned',
         is_public: shareWithCommunity,
+        selected_stay: selectedStay,
+        quote_details: quoteDetails,
+        client_today: getTodayIso(),
         ...(coverImg ? { cover_image: coverImg } : {}),
       });
 
@@ -1682,98 +1904,72 @@ export default function PlannerPage({ onMenuOpen }) {
     }
   }, [messages, typing]);
 
-  async function handleSelectDestinationSuggestion(choice, context = {}) {
-    const isKeep = choice.startsWith('Keep "');
-    const cleanDest = isKeep ? choice.replace(/^Keep\s+"([^"]+)"$/i, '$1') : choice;
-
-    setMessages(prev => [...prev, { role: 'user', text: cleanDest }]);
-    setPendingSuggestion(null);
-
-    const merged = {
-      ...accumulatedReqs,
-      ...context,
-      destination: cleanDest
-    };
-    setAccumulatedReqs(merged);
-
-    // If core requirements are already filled, generate itinerary!
-    const hasDuration = Boolean(merged.duration_days);
-    const hasGroup = Boolean(merged.group_size);
-    const hasBudget = Boolean(merged.budget_amount);
-
-    if (hasDuration && (hasGroup || hasBudget)) {
-      setTyping(true);
-      const effectiveDuration = merged.duration_days || 3;
-      const effectiveGroup = merged.group_size || 1;
-      const currencyCode = merged.budget_currency || 'USD';
-      const budgetText = merged.budget_amount ? ` with a budget of ${formatCurrency(merged.budget_amount, currencyCode)}` : '';
-
-      setMessages(prev => [
-        ...prev,
-        {
-          role: 'ai',
-          text: `Got it! Putting together your ${effectiveDuration}-day plan for ${cleanDest} for ${effectiveGroup} guest${effectiveGroup !== 1 ? 's' : ''}${budgetText}...`
-        }
-      ]);
-
-      const fullPrompt = `Plan a ${effectiveDuration}-day trip to ${cleanDest} for ${effectiveGroup} travelers${merged.budget_amount ? ` on a ${merged.budget_amount} ${currencyCode} budget` : ''}. Travel style: ${merged.travel_style || 'Balanced'}.`;
-
-      try {
-        const result = await planTrip({
-          prompt: fullPrompt,
-          group_size: effectiveGroup,
-          markup_percentage: 10
-        });
-        setTyping(false);
-
-        if (result.itinerary && result.itinerary.length > 0) {
-          setPlan(result);
-          const destTitle = result.extracted_requirements?.destination || cleanDest;
-          const followUpGreeting = `Here’s your ${effectiveDuration}-day plan for **${destTitle}**.\n\nOn the right, you can pick a place to stay (the trip estimate updates right away), tweak any day's activities, or check the cost breakdown.\n\n**Have questions about ${destTitle}?** Ask me about the weather, what to pack, local restaurants, or getting around.`;
-
-          setMessages(prev => [
-            ...prev,
-            {
-              role: 'ai',
-              text: followUpGreeting
-            }
-          ]);
-        } else {
-          setMessages(prev => [
-            ...prev,
-            {
-              role: 'ai',
-              text: "I encountered an issue generating the full itinerary. Please try providing more details or rephrasing your request."
-            }
-          ]);
-        }
-      } catch (err) {
-        setTyping(false);
-        setMessages(prev => [
-          ...prev,
-          {
-            role: 'ai',
-            text: "Unable to complete plan generation right now. Please try again."
-          }
-        ]);
+  function markAllOptionsAnswered(prevMsgs, chosenText = null, matchExact = false, targetIdx = null) {
+    return prevMsgs.map((m, i) => {
+      const hasInteractive = Boolean((m.suggestions && m.suggestions.length > 0) || m.isDateChoice || m.showDatePicker);
+      if (!m.answered && hasInteractive) {
+        const isTarget = targetIdx !== null ? i === targetIdx : true;
+        const picked = isTarget && chosenText && (!matchExact || m.suggestions?.includes(chosenText))
+          ? chosenText
+          : (m.selectedOption || null);
+        return { ...m, answered: true, selectedOption: picked };
       }
-    } else if (!hasDuration) {
-      setMessages(prev => [
-        ...prev,
-        {
-          role: 'ai',
-          text: `Sounds exciting! How many days are you planning for your visit to ${cleanDest}? Also let me know if you have a preferred budget or group size in mind.`
-        }
-      ]);
-    } else {
-      setMessages(prev => [
-        ...prev,
-        {
-          role: 'ai',
-          text: `Great, ${merged.duration_days} days in ${cleanDest}! How many travelers will be in your group, and do you have a target budget in mind?`
-        }
-      ]);
-    }
+      return m;
+    });
+  }
+
+  function applyHotelSelectionToPlanState(prev, nextHotelOptions, activeHotel) {
+    const dur = prev.extracted_requirements?.duration_days || prev.itinerary?.length || 1;
+    const grp = prev.extracted_requirements?.group_size || 1;
+    const nights = Math.max(dur - 1, 1);
+    const diningC = prev.quote?.base_costs?.dining || 0;
+    const transitC = prev.quote?.base_costs?.transport || 0;
+    const actsC = prev.quote?.base_costs?.activities || 0;
+    const accomC = activeHotel ? (activeHotel.price_per_night || 0) * nights : 0;
+    const newBase = accomC + diningC + transitC + actsC;
+    const mPct = prev.quote?.commission?.markup_percentage ?? 10;
+    const mAmt = Math.round(newBase * (mPct / 100));
+    const newTotal = newBase + mAmt;
+    return {
+      hotel_options: nextHotelOptions,
+      quote: {
+        ...prev.quote,
+        base_costs: {
+          ...prev.quote?.base_costs,
+          accommodation: accomC,
+          total_base: newBase,
+        },
+        commission: { markup_percentage: mPct, amount: mAmt },
+        total_client_price: newTotal,
+        total_price: newTotal,
+        base_cost: newBase,
+        markup_amount: mAmt,
+        per_person: Math.round(newTotal / Math.max(grp, 1)),
+        per_day: Math.round(newTotal / Math.max(dur, 1)),
+        expense_distribution: newBase > 0 ? {
+          accommodation_pct: Math.round((accomC / newBase) * 100),
+          dining_pct: Math.round((diningC / newBase) * 100),
+          transport_pct: Math.round((transitC / newBase) * 100),
+          activities_pct: Math.round((actsC / newBase) * 100),
+        } : { accommodation_pct: 0, dining_pct: 35, transport_pct: 35, activities_pct: 30 },
+        itemized_breakdown: {
+          ...prev.quote?.itemized_breakdown,
+          accommodation: activeHotel
+            ? {
+                label: `Boutique Stay: ${activeHotel.name}`,
+                nights,
+                rate_per_night: activeHotel.price_per_night || 0,
+                subtotal: accomC,
+              }
+            : {
+                label: 'No overnight stay selected',
+                nights: 0,
+                rate_per_night: 0,
+                subtotal: 0,
+              },
+        },
+      },
+    };
   }
 
   function applyChatUpdatesToPlan(chatRes) {
@@ -1791,130 +1987,221 @@ export default function PlannerPage({ onMenuOpen }) {
           hotels: prev.map_data?.hotels || [],
           attractions: prev.map_data?.attractions || [],
         };
+      } else if (chatRes.food_spots && Array.isArray(chatRes.food_spots) && chatRes.food_spots.length > 0) {
+        next.map_data = {
+          ...(prev.map_data || {}),
+          food_spots: chatRes.food_spots,
+        };
       }
       if (chatRes.clear_selected_stay) {
-        next.hotel_options = (prev.hotel_options || []).map(h => ({ ...h, selected: false }));
-        const diningC = prev.quote?.base_costs?.dining || 0;
-        const transitC = prev.quote?.base_costs?.transport || 0;
-        const actsC = prev.quote?.base_costs?.activities || 0;
-        const newBase = diningC + transitC + actsC;
-        const mPct = prev.quote?.commission?.markup_percentage || 10;
-        const mAmt = Math.round(newBase * (mPct / 100));
-        const newTotal = newBase + mAmt;
-        next.quote = {
-          ...prev.quote,
-          base_costs: { ...prev.quote?.base_costs, accommodation: 0, total_base: newBase },
-          commission: { markup_percentage: mPct, amount: mAmt },
-          total_client_price: newTotal,
-          total_price: newTotal,
-          base_cost: newBase,
-          markup_amount: mAmt,
-        };
+        const clearedHotels = (prev.hotel_options || []).map(h => ({ ...h, selected: false }));
+        next = { ...next, ...applyHotelSelectionToPlanState(next, clearedHotels, null) };
+      } else if (chatRes.selected_hotel_name && prev.hotel_options?.length > 0) {
+        const targetLower = chatRes.selected_hotel_name.toLowerCase();
+        const target = prev.hotel_options.find(h => h.name?.toLowerCase() === targetLower)
+          || prev.hotel_options.find(h => h.name?.toLowerCase().includes(targetLower) || targetLower.includes(h.name?.toLowerCase()));
+        if (target) {
+          const updatedHotels = prev.hotel_options.map(h => ({ ...h, selected: h.id === target.id }));
+          next = { ...next, ...applyHotelSelectionToPlanState(next, updatedHotels, target) };
+        }
+      } else if (chatRes.enable_stays && prev.hotel_options?.length > 0 && !prev.hotel_options.some(h => h.selected)) {
+        const target = prev.hotel_options[0];
+        const updatedHotels = prev.hotel_options.map(h => ({ ...h, selected: h.id === target.id }));
+        next = { ...next, ...applyHotelSelectionToPlanState(next, updatedHotels, target) };
       }
       return next;
     });
   }
 
-  async function handleTimeChoice(choice, reqContext = {}) {
-    const nextReqs = {
-      ...accumulatedReqs,
-      ...reqContext,
-      timeWindow: choice,
-    };
-    setAccumulatedReqs(nextReqs);
-    setMessages(prev => [...prev, { role: 'user', text: choice }]);
+  async function processPlannerEvaluation(payloadText, stepHint = null, destOptsHint = null, historySnapshot = messages) {
+    const formattedHistory = historySnapshot.map(m => ({
+      role: (m.role === 'ai' || m.role === 'agent') ? 'assistant' : m.role,
+      content: m.text,
+    }));
 
-    if (!nextReqs.stayPreference) {
+    const evalRes = await evaluatePlannerTurn({
+      user_message: payloadText,
+      current_state: accumulatedReqs,
+      pending_step: stepHint ?? pendingAgentStep,
+      pending_destination_options: destOptsHint ?? pendingDestOptions,
+      chat_history: formattedHistory,
+    });
+
+    const nextState = evalRes.updated_state || accumulatedReqs;
+    setAccumulatedReqs(nextState);
+    const nextStep = evalRes.next_step || null;
+    setPendingAgentStep(nextStep);
+    const nextOpts = nextStep === 'destination' && Array.isArray(evalRes.options) ? evalRes.options : [];
+    setPendingDestOptions(nextOpts);
+
+    if (evalRes.status === 'needs_confirmation' && nextOpts.length > 0) {
+      setPendingSuggestion({
+        intended: nextOpts[0],
+        suggestions: nextOpts,
+        context: nextState,
+      });
+    } else {
+      setPendingSuggestion(null);
+    }
+
+    if (!evalRes.ready_to_plan) {
+      if (nextStep === 'budget' || evalRes.show_budget_input) {
+        setCustomBudgetAmount('');
+        setCustomBudgetCurrency(nextState.home_currency || '');
+      }
+      setTyping(false);
       setMessages(prev => [
         ...prev,
         {
           role: 'ai',
-          text: `Got it (${choice})! One more quick question: are you looking for a place to stay, or staying with friends / visiting just for the day?`,
-          suggestions: ['Show available stays (optional)', 'Staying with friends (no stay)', 'Day trip (no stay)'],
-          isStayChoice: true,
-          pendingContext: nextReqs,
-        }
+          text: evalRes.assistant_message,
+          suggestions: evalRes.options?.length ? evalRes.options : undefined,
+          showDatePicker: Boolean(evalRes.show_date_picker),
+          isDateChoice: Boolean(evalRes.show_date_picker || nextStep === 'date'),
+          showBudgetInput: Boolean(evalRes.show_budget_input || nextStep === 'budget'),
+          homeCurrency: nextState.home_currency || null,
+          step: nextStep,
+          pendingContext: nextState,
+        },
       ]);
       return;
     }
 
-    await handleStayChoice(
-      nextReqs.stayPreference === 'no_stay' ? 'Staying with friends (no stay)' : 'Show available stays (optional)',
-      nextReqs,
-      false
-    );
-  }
-
-  async function handleStayChoice(choice, reqContext = {}, pushUserMsg = true) {
-    const isNoStay = /friend|day trip|no stay/i.test(choice);
-    const nextReqs = {
-      ...accumulatedReqs,
-      ...reqContext,
-      stayPreference: isNoStay ? 'no_stay' : 'show_stays',
-    };
-    setAccumulatedReqs(nextReqs);
-    if (pushUserMsg) {
-      setMessages(prev => [...prev, { role: 'user', text: choice }]);
-    }
-
-    const effectiveDuration = nextReqs.duration_days || 1;
-    const effectiveGroup = nextReqs.group_size || 1;
-    const currencyCode = nextReqs.budget_currency || 'USD';
-    const budgetText = nextReqs.budget_amount ? ` with a budget of ${formatCurrency(nextReqs.budget_amount, currencyCode)}` : '';
-    const stayText = isNoStay ? ' Staying with friends / no hotel needed.' : ' Include available nearby stays without pre-selecting.';
-    const timeText = nextReqs.timeWindow ? ` Time window: ${nextReqs.timeWindow}.` : '';
-
-    setTyping(true);
+    // Schema is complete & validated — generate the full itinerary!
     setMessages(prev => [
       ...prev,
-      {
-        role: 'ai',
-        text: `Got it! Putting together your ${effectiveDuration}-day plan for ${nextReqs.destination} for ${effectiveGroup} guest${effectiveGroup !== 1 ? 's' : ''}${budgetText}...`
-      }
+      { role: 'ai', text: evalRes.assistant_message },
     ]);
 
-    const fullPrompt = `Plan a ${effectiveDuration}-day trip to ${nextReqs.destination} for ${effectiveGroup} travelers${nextReqs.budget_amount ? ` on a ${nextReqs.budget_amount} ${currencyCode} budget` : ''}. Travel style: ${nextReqs.travel_style || 'Balanced'}.${timeText}${stayText}`;
+    const effectiveDuration = nextState.duration_days || 3;
+    const effectiveGroup = nextState.group_size || 1;
+    const currencyCode = nextState.budget_currency || 'USD';
+    const isNoStay = nextState.needs_stay === false;
+    const dateNote = nextState.start_date ? ` Starting ${nextState.start_date}.` : '';
+    const timeNote = nextState.time_window ? ` Time window: ${nextState.time_window}.` : '';
+    const stayNote = isNoStay
+      ? ' Staying with friends / no hotel needed.'
+      : ' Include available nearby stays without pre-selecting.';
+    const interestsNote = nextState.interests?.length ? ` Interests: ${nextState.interests.join(', ')}.` : '';
+    const fullPrompt = `Plan a ${effectiveDuration}-day trip to ${nextState.destination} for ${effectiveGroup} travelers${nextState.budget_amount ? ` on a ${nextState.budget_amount} ${currencyCode} budget` : ''}. Travel style: ${nextState.travel_style || 'Balanced mix'}.${dateNote}${timeNote}${stayNote}${interestsNote}`;
 
-    try {
-      const result = await planTrip({
-        prompt: fullPrompt,
-        group_size: effectiveGroup,
-        markup_percentage: 10
-      });
-      setTyping(false);
+    const result = await planTrip({
+      prompt: fullPrompt,
+      group_size: effectiveGroup,
+      markup_percentage: 10,
+      start_date: nextState.start_date || null,
+    });
+    setTyping(false);
 
-      if (result.itinerary && result.itinerary.length > 0) {
-        setPlan(result);
-        const destTitle = result.extracted_requirements?.destination || nextReqs.destination;
-        const stayHint = isNoStay
-          ? 'No overnight stay was added to your budget (you can still browse optional stays in the **Where to Stay** tab anytime).'
-          : 'You can browse optional stays in **Where to Stay** (none are pre-selected until you click one).';
+    if (result.itinerary && result.itinerary.length > 0) {
+      let finalResult = {
+        ...result,
+        extracted_requirements: {
+          ...(result.extracted_requirements || {}),
+          destination: result.extracted_requirements?.destination || nextState.destination,
+          duration_days: result.extracted_requirements?.duration_days || effectiveDuration,
+          group_size: result.extracted_requirements?.group_size || effectiveGroup,
+          start_date: result.extracted_requirements?.start_date || nextState.start_date,
+          end_date: result.extracted_requirements?.end_date || nextState.end_date,
+          travel_style: result.extracted_requirements?.travel_style || nextState.travel_style,
+        },
+      };
+      if (isNoStay && finalResult.hotel_options?.some(h => h.selected)) {
+        const cleared = finalResult.hotel_options.map(h => ({ ...h, selected: false }));
+        finalResult = { ...finalResult, ...applyHotelSelectionToPlanState(finalResult, cleared, null) };
+      }
+      setPlan(finalResult);
+      const destTitle = finalResult.extracted_requirements?.destination || nextState.destination;
+      const stayHint = isNoStay
+        ? 'No overnight stay was added to your budget (you can still browse optional stays in **Where to Stay** or type in chat to add one).'
+        : 'You can choose your preferred stay in **Where to Stay** (or ask me in chat to switch or remove stays anytime).';
+      setMessages(prev => [
+        ...prev,
+        {
+          role: 'ai',
+          text: `Here’s your ${effectiveDuration}-day plan for **${destTitle}**.\n\n${stayHint}\n\nAsk me about the weather, food spots, stays, or any day edits anytime.`,
+        },
+      ]);
+    } else {
+      setMessages(prev => [
+        ...prev,
+        {
+          role: 'ai',
+          text: 'I encountered an issue generating the full itinerary. Please try again with a bit more detail.',
+        },
+      ]);
+    }
+  }
+
+  async function handleOptionSelect(sug, msg, msgIdx, { isCalendarDate = false, isBudgetInput = false } = {}) {
+    if (answeredMsgIdsRef.current.has(msgIdx) || loading || typing || msg.answered || msgIdx < messages.length - 1) return;
+    answeredMsgIdsRef.current.add(msgIdx);
+
+    const isDateStep = Boolean(msg.isDateChoice || msg.showDatePicker || msg.step === 'date' || isCalendarDate);
+    let payloadText = sug;
+    let displayText = sug;
+
+    if (isDateStep) {
+      const parsed = validateTravelDateInput(sug);
+      if (parsed.error || !parsed.iso) {
         setMessages(prev => [
-          ...prev,
+          ...markAllOptionsAnswered(prev, sug, false, msgIdx),
+          { role: 'user', text: sug },
           {
             role: 'ai',
-            text: `Here’s your ${effectiveDuration}-day plan for **${destTitle}**.\n\n${stayHint}\n\nAsk me for **nearby food spots**, **route stops**, or **quick tea/break stops** and I will update your itinerary and map right away.`
-          }
+            text: `⚠️ ${parsed.error || 'Please choose a valid future travel date.'}`,
+            suggestions: ['Tomorrow', 'This Weekend', 'Next Week'],
+            showDatePicker: true,
+            isDateChoice: true,
+            step: 'date',
+            pendingContext: accumulatedReqs,
+          },
         ]);
-      } else {
-        setMessages(prev => [...prev, { role: 'ai', text: 'I encountered an issue generating the full itinerary. Please try again.' }]);
+        setPendingAgentStep('date');
+        return;
       }
+      payloadText = parsed.iso;
+      displayText = sug === parsed.iso ? parsed.iso : `${sug} (${parsed.iso})`;
+    }
+
+    if (isCalendarDate) {
+      setCustomDateInput('');
+    }
+    if (isBudgetInput) {
+      setCustomBudgetAmount('');
+    }
+
+    const updatedHistory = [...markAllOptionsAnswered(messages, sug, false, msgIdx), { role: 'user', text: displayText }];
+    setMessages(updatedHistory);
+    setTyping(true);
+    setError('');
+
+    try {
+      const destOpts = msg.step === 'destination'
+        ? (msg.suggestions || pendingDestOptions)
+        : pendingDestOptions;
+      await processPlannerEvaluation(payloadText, msg.step || pendingAgentStep, destOpts, updatedHistory);
     } catch (err) {
       setTyping(false);
-      setMessages(prev => [...prev, { role: 'ai', text: 'Unable to complete plan generation right now. Please try again.' }]);
+      const isAuthErr = err.status === 401;
+      const errorMsg = isAuthErr ? 'Please log in to continue planning.' : (err.message || 'Something went wrong. Please try again.');
+      setError(errorMsg);
+      setMessages(prev => [...prev, { role: 'ai', text: errorMsg }]);
+      if (isAuthErr) setTimeout(() => navigate('/login'), 1500);
     }
   }
 
   async function handleSendPromptText(customText) {
     if (!customText || loading || typing) return;
     setQuery('');
-    setMessages(prev => [...prev, { role: 'user', text: customText }]);
+    const updatedHistory = [...markAllOptionsAnswered(messages), { role: 'user', text: customText }];
+    setMessages(updatedHistory);
     setTyping(true);
     setError('');
 
     try {
       const chatDestination = plan?.extracted_requirements?.destination || destinationParam || 'Unknown destination';
-      const formattedHistory = messages.map(m => ({
+      const formattedHistory = updatedHistory.map(m => ({
         role: (m.role === 'ai' || m.role === 'agent') ? 'assistant' : m.role,
         content: m.text
       }));
@@ -1930,18 +2217,19 @@ export default function PlannerPage({ onMenuOpen }) {
 
   async function handleSend() {
     const trimmed = query.trim();
-    if (!trimmed || loading) return;
+    if (!trimmed || loading || typing) return;
 
-    setMessages(prev => [...prev, { role: 'user', text: trimmed }]);
+    const updatedHistory = [...markAllOptionsAnswered(messages, trimmed, true), { role: 'user', text: trimmed }];
+    setMessages(updatedHistory);
     setQuery('');
     setTyping(true);
     setError('');
 
     try {
       if (plan) {
-        // Follow-up chat within an existing plan
+        // Follow-up chat within an existing plan (including stay changes via text)
         const chatDestination = plan.extracted_requirements?.destination || destinationParam || 'Unknown destination';
-        const formattedHistory = messages.map(m => ({
+        const formattedHistory = updatedHistory.map(m => ({
           role: (m.role === 'ai' || m.role === 'agent') ? 'assistant' : m.role,
           content: m.text
         }));
@@ -1950,323 +2238,7 @@ export default function PlannerPage({ onMenuOpen }) {
         applyChatUpdatesToPlan(chatRes);
         setMessages(prev => [...prev, { role: 'ai', text: chatRes.chatbot_answer }]);
       } else {
-        // 0. Check if user is confirming or rejecting a pending destination suggestion
-        if (pendingSuggestion) {
-          const isAffirmative = /^(yes|yeah|yep|sure|ok|okay|confirm|correct|right|that one|please do|y)\b/i.test(trimmed);
-          const isNegative = /^(no|nope|nah|neither|none|wrong)\b/i.test(trimmed);
-
-          if (isAffirmative) {
-            setTyping(false);
-            await handleSelectDestinationSuggestion(pendingSuggestion.intended, pendingSuggestion.context);
-            return;
-          } else if (isNegative) {
-            setTyping(false);
-            setPendingSuggestion(null);
-            setMessages(prev => [
-              ...prev,
-              {
-                role: 'ai',
-                text: "Understood! Where would you like to travel instead? Share your dream destination, and we'll craft your bespoke journey."
-              }
-            ]);
-            return;
-          }
-        }
-
-        // 1. Check for simple greeting
-        const isGreeting = /^(hi|hello|hey|hola|greetings|good (morning|afternoon|evening))\b/i.test(trimmed);
-        if (isGreeting && !trimmed.toLowerCase().includes('plan') && !trimmed.toLowerCase().includes('go to') && !trimmed.toLowerCase().includes('trip') && !trimmed.toLowerCase().includes('budget')) {
-          setTyping(false);
-          setMessages(prev => [
-            ...prev,
-            {
-              role: 'ai',
-              text: "Hello! I'm your VoyageIQ AI Travel Architect. Where are you dreaming of traveling? Tell me a destination, or ask me about any place in the world."
-            }
-          ]);
-          return;
-        }
-
-        // 2. Extract requirements from user message
-        let extracted = {};
-
-        // Conversational short-answer heuristics (e.g. user answered "7", "5 people", "$2000", etc.)
-        const lastAiMsg = messages.filter(m => m.role === 'ai').slice(-1)[0]?.text || '';
-        const isAskingDuration = /how many days|duration|days are you planning/i.test(lastAiMsg);
-        const isAskingGroup = /how many (travelers|guests|people)|group size/i.test(lastAiMsg);
-        const isAskingBudget = /budget|target budget|how much/i.test(lastAiMsg);
-
-        // Check if user answered duration (e.g., "7", "7 days", "1 week")
-        const explicitDays = /days?|d\b/i.test(trimmed);
-        const explicitPeople = /people|guests?|travelers?|pax|adults?|persons?/i.test(trimmed);
-
-        const dayMatch = trimmed.match(/^(\d{1,2})\s*(?:days?|d)?$/i);
-        const weekMatch = trimmed.match(/^(\d{1,2})\s*weeks?$/i);
-        if (explicitDays || (dayMatch && !explicitPeople && (isAskingDuration || !accumulatedReqs.duration_days))) {
-          if (dayMatch) extracted.duration_days = parseInt(dayMatch[1], 10);
-        } else if (weekMatch) {
-          extracted.duration_days = parseInt(weekMatch[1], 10) * 7;
-        }
-
-        // Check if user answered group size (e.g., "2", "2 people", "solo", "couple")
-        const groupMatch = trimmed.match(/^(\d{1,2})\s*(?:people|guests|travelers|pax|adults|persons?)?$/i);
-        if (explicitPeople && groupMatch) {
-          extracted.group_size = parseInt(groupMatch[1], 10);
-        } else if (groupMatch && !explicitDays && isAskingGroup && !isAskingDuration && !accumulatedReqs.group_size) {
-          extracted.group_size = parseInt(groupMatch[1], 10);
-        } else if (/^(solo|just me|alone)$/i.test(trimmed)) {
-          extracted.group_size = 1;
-        } else if (/^(couple|two of us)$/i.test(trimmed)) {
-          extracted.group_size = 2;
-        }
-
-        // Check if user answered budget (e.g. "$3000", "50000 inr", "2500")
-        const budgetMatch = trimmed.match(/^(?:[\$€£₹]|rs\.?|inr|usd|eur|gbp)?\s*(\d{2,7})\s*(?:[\$€£₹]|rs\.?|inr|usd|eur|gbp)?$/i);
-        if (budgetMatch && (isAskingBudget || (!accumulatedReqs.budget_amount && parseInt(budgetMatch[1], 10) >= 100))) {
-          extracted.budget_amount = parseInt(budgetMatch[1], 10);
-          if (/[₹]|rs|inr/i.test(trimmed)) extracted.budget_currency = 'INR';
-          else if (/[€]|eur/i.test(trimmed)) extracted.budget_currency = 'EUR';
-          else if (/[£]|gbp/i.test(trimmed)) extracted.budget_currency = 'GBP';
-          else extracted.budget_currency = 'USD';
-        }
-
-        // Contextual AI extraction for richer inputs
-        const contextualPrompt = accumulatedReqs.destination && !trimmed.toLowerCase().includes(accumulatedReqs.destination.toLowerCase())
-          ? `For a trip to ${accumulatedReqs.destination}: ${trimmed}`
-          : trimmed;
-
-        try {
-          const aiExtracted = await extractPreferences(trimmed, accumulatedReqs.destination || null);
-          extracted = { ...aiExtracted, ...extracted };
-        } catch (e) {
-          console.warn('Extraction fallback:', e);
-        }
-
-        // 2b. Spellcheck and resolve destination if candidate entered without an established destination
-        // If user sent a short direct place name (e.g. "paal velicham, wayanad"), preserve it rather than letting LLM truncate it
-        const looksLikeDirectPlace = !accumulatedReqs.destination && !dayMatch && !weekMatch && !groupMatch && !budgetMatch && trimmed.split(/\s+/).length <= 5 && trimmed.length > 2;
-        const candidateDest = looksLikeDirectPlace
-          ? trimmed
-          : (extracted.destination || (looksLikeDirectPlace ? trimmed : null));
-
-        if (candidateDest && !accumulatedReqs.destination) {
-          let res = null;
-          try {
-            res = await resolveDestination(candidateDest);
-          } catch (resErr) {
-            console.warn('Destination resolve failed:', resErr);
-          }
-
-          const hasTypo = Boolean(extracted.is_destination_typo || extracted.did_you_mean || res?.is_typo);
-          const didYouMean = extracted.did_you_mean || res?.did_you_mean || (res?.is_typo ? res.canonical : null);
-
-          if (hasTypo && didYouMean) {
-            const rawSuggestions = (extracted.destination_suggestions?.length > 0 ? extracted.destination_suggestions : res?.suggestions) || [];
-            const uniqueSuggestions = Array.from(new Set([didYouMean, ...rawSuggestions].filter(Boolean)));
-            const pillOptions = [...uniqueSuggestions, `Keep "${trimmed}"`];
-
-            setPendingSuggestion({
-              intended: didYouMean,
-              suggestions: pillOptions,
-              context: extracted,
-            });
-
-            setTyping(false);
-            setMessages(prev => [
-              ...prev,
-              {
-                role: 'ai',
-                text: uniqueSuggestions.length > 1
-                  ? `Did you mean one of these places? Tap below to confirm or keep what you typed:`
-                  : `Did you mean **${didYouMean}**? Tap below to confirm or choose an option:`,
-                suggestions: pillOptions,
-                pendingConfirmation: didYouMean,
-                pendingContext: extracted,
-              }
-            ]);
-            return;
-          } else if (res?.canonical && !hasTypo) {
-            // Confirmed canonical match without typo
-            extracted.destination = res.canonical;
-          }
-        }
-
-        // Detect stay preference from LLM extraction + natural language phrasing
-        let stayPref = accumulatedReqs.stayPreference || null;
-        if (extracted.needs_stay === false || /(no stay|no hotel|don't want stay|dont want stay|don't need stay|dont need stay|friend'?s house|friends house|staying with friend|own place|day trip|not staying|skip stay|without stay)/i.test(trimmed)) {
-          stayPref = 'no_stay';
-        } else if (extracted.needs_stay === true || /(stays?\s*included|hotels?\s*included|accommodation\s*included|with\s+(?:a\s+)?stays?|with\s+hotels?|need\s+(?:a\s+)?stays?|show\s+stays?|want\s+(?:a\s+)?hotel|book\s+(?:a\s+)?(?:stay|hotel|room)|include\s+(?:a\s+)?(?:stay|stays|hotel|hotels)|yes.*stay|find\s+stays?)/i.test(trimmed)) {
-          stayPref = 'show_stays';
-        }
-
-        const isChangingDest = /\b(instead|switch to|change destination|actually let's go to)\b/i.test(trimmed);
-        const timeWindowVal = extracted.time_window || accumulatedReqs.timeWindow || null;
-        const updated = {
-          ...accumulatedReqs,
-          ...((!accumulatedReqs.destination || isChangingDest) && extracted.destination ? { destination: extracted.destination } : {}),
-          ...(extracted.duration_days ? { duration_days: extracted.duration_days } : {}),
-          ...(extracted.group_size ? { group_size: extracted.group_size } : {}),
-          ...(extracted.budget_amount ? { budget_amount: extracted.budget_amount } : {}),
-          ...(extracted.budget_currency ? { budget_currency: extracted.budget_currency } : {}),
-          ...(extracted.travel_style ? { travel_style: extracted.travel_style } : {}),
-          ...(extracted.interests?.length > 0 ? { interests: extracted.interests } : {}),
-          ...(timeWindowVal ? { timeWindow: timeWindowVal } : {}),
-          ...(stayPref ? { stayPreference: stayPref } : {}),
-        };
-        setAccumulatedReqs(updated);
-
-        // If a plan is already generated, route follow-up queries & chips directly to destination RAG chat
-        if (plan) {
-          const effectiveDest = updated.destination || plan.extracted_requirements?.destination || activeDestinationName;
-          const formattedHistory = messages.map(m => ({
-            role: (m.role === 'ai' || m.role === 'agent') ? 'assistant' : m.role,
-            content: m.text
-          }));
-          const chatRes = await chatWithPlanner(trimmed, effectiveDest, formattedHistory);
-          setTyping(false);
-          setMessages(prev => [...prev, { role: 'ai', text: chatRes.chatbot_answer }]);
-          return;
-        }
-
-        // 3. Real RAG Chatbot: answer any trip/destination question naturally during planning without losing requirements
-        const hasPlanInputs = Boolean(extracted.duration_days || extracted.budget_amount || extracted.group_size || extracted.needs_stay !== null);
-        const isQuestion = Boolean(extracted.is_question) ||
-                           /\b(tell me|what is|what are|how is|how's|where is|which|can you tell|info about|recommendations for|things to do|why should|weather|hotels?|stays?|restaurants?|places to visit|pack|packing|enough|cost)\b/i.test(trimmed) ||
-                           (trimmed.endsWith('?') && !hasPlanInputs);
-
-        if (isQuestion && !hasPlanInputs && updated.destination) {
-          const formattedHistory = messages.map(m => ({
-            role: (m.role === 'ai' || m.role === 'agent') ? 'assistant' : m.role,
-            content: m.text
-          }));
-          const chatRes = await chatWithPlanner(trimmed, updated.destination, formattedHistory);
-          setTyping(false);
-          const missingBits = [];
-          if (!updated.duration_days) missingBits.push('how many days');
-          if (!updated.budget_amount && !updated.group_size) missingBits.push('your budget or group size');
-          const followUpHint = missingBits.length > 0
-            ? `\n\n*Whenever you're ready to build the itinerary for ${updated.destination}, just share ${missingBits.join(' and ')}!*`
-            : `\n\n*Want me to generate your ${updated.duration_days}-day itinerary for ${updated.destination} now? Just say "create the plan" or pick a daily time window!*`;
-          setMessages(prev => [...prev, { role: 'ai', text: `${chatRes.chatbot_answer}${followUpHint}` }]);
-          return;
-        }
-
-        // 4. Check if we have enough core data in the schema to generate the plan
-        const hasDestination = Boolean(updated.destination);
-        const hasDuration = Boolean(updated.duration_days);
-        const hasBudget = Boolean(updated.budget_amount);
-        const hasGroup = Boolean(updated.group_size);
-        const isExplicitGenerate = /(create|generate|build|make|ready to plan) (the |an |a )?(plan|itinerary|trip)/i.test(trimmed) || 
-                                  /(surprise me|just plan|with defaults)/i.test(trimmed);
-
-        // If core requirements are filled (or explicit generate requested with a destination):
-        if (hasDestination && ((hasDuration && (hasBudget || hasGroup)) || isExplicitGenerate)) {
-          // Ask for available time window first if not mentioned yet
-          if (!updated.timeWindow && !isExplicitGenerate) {
-            setTyping(false);
-            setMessages(prev => [
-              ...prev,
-              {
-                role: 'ai',
-                text: `Got your details for **${updated.destination}**! What time of day works best for you?`,
-                suggestions: [
-                  'Morning to Evening (9 AM – 6 PM)',
-                  'Early Start to Afternoon (6 AM – 3 PM)',
-                  'Afternoon to Night (2 PM – 9 PM)',
-                  'Full Flexible Day (8 AM – 9 PM)',
-                ],
-                isTimeChoice: true,
-                pendingContext: updated,
-              }
-            ]);
-            return;
-          }
-
-          // Ask about stay preference before generating if not specified yet
-          if (!updated.stayPreference && !isExplicitGenerate) {
-            setTyping(false);
-            setMessages(prev => [
-              ...prev,
-              {
-                role: 'ai',
-                text: `Are you looking for a place to stay in **${updated.destination}**, or staying with friends / just visiting for the day?`,
-                suggestions: ['Show available stays (optional)', 'Staying with friends (no stay)', 'Day trip (no stay)'],
-                isStayChoice: true,
-                pendingContext: updated,
-              }
-            ]);
-            return;
-          }
-
-          const effectiveDuration = updated.duration_days || 3;
-          const effectiveGroup = updated.group_size || 1;
-          const currencyCode = updated.budget_currency || 'USD';
-          const budgetText = updated.budget_amount ? ` with a budget of ${formatCurrency(updated.budget_amount, currencyCode)}` : '';
-          const stayNote = updated.stayPreference === 'no_stay' ? ' Staying with friends / no hotel needed.' : '';
-          const timeNote = updated.timeWindow ? ` Time window: ${updated.timeWindow}.` : '';
-
-          setMessages(prev => [
-            ...prev,
-            {
-              role: 'ai',
-              text: `Got it! Putting together your ${effectiveDuration}-day plan for ${updated.destination} for ${effectiveGroup} guest${effectiveGroup !== 1 ? 's' : ''}${budgetText}...`
-            }
-          ]);
-
-          const fullPrompt = `Plan a ${effectiveDuration}-day trip to ${updated.destination} for ${effectiveGroup} travelers${updated.budget_amount ? ` on a ${updated.budget_amount} ${currencyCode} budget` : ''}. Travel style: ${updated.travel_style || 'Balanced'}.${timeNote}${stayNote} Brief: ${trimmed}`;
-
-          const result = await planTrip({
-            prompt: fullPrompt,
-            group_size: effectiveGroup,
-            markup_percentage: 10
-          });
-          setTyping(false);
-
-          if (result.itinerary && result.itinerary.length > 0) {
-            setPlan(result);
-            const destTitle = result.extracted_requirements?.destination || updated.destination;
-            const followUpGreeting = `Here’s your ${effectiveDuration}-day plan for **${destTitle}**.\n\nOn the right, you can pick a place to stay (the trip estimate updates right away), tweak any day's activities, or check the cost breakdown.\n\n**Have questions about ${destTitle}?** Ask me about the weather, what to pack, local restaurants, or getting around.`;
-
-            setMessages(prev => [
-              ...prev,
-              {
-                role: 'ai',
-                text: followUpGreeting
-              }
-            ]);
-          } else {
-            setMessages(prev => [
-              ...prev,
-              {
-                role: 'ai',
-                text: "I encountered an issue generating the full itinerary. Please try providing more details or rephrasing your request."
-              }
-            ]);
-          }
-        } else {
-          // Schema is incomplete! Ask clarifying questions to fill the remaining data in the schema
-          setTyping(false);
-          let replyText = "";
-
-          if (!hasDestination) {
-            replyText = "Where would you like to travel? Share your dream destination, and we'll craft your bespoke journey.";
-          } else if (!hasDuration && !hasGroup && !hasBudget) {
-            replyText = `${updated.destination} is a fantastic choice! To design the perfect bespoke itinerary, could you let me know:\n• How many days are you planning to visit?\n• How many travelers will be in your group?\n• What is your approximate target budget or preferred travel style?`;
-          } else if (!hasDuration && hasBudget) {
-            replyText = `Noted! We have recorded your budget of ${formatCurrency(updated.budget_amount, updated.budget_currency)} for ${updated.destination}. To complete your plan, could you tell me:\n• How many days would you like your trip to be?\n• How many travelers will be joining?`;
-          } else if (!hasDuration) {
-            replyText = `Sounds exciting! How many days are you planning for your visit to ${updated.destination}? Also let me know if you have a preferred budget or group size in mind.`;
-          } else if (!hasGroup && !hasBudget) {
-            replyText = `Great, ${updated.duration_days} days in ${updated.destination}! To ensure accurate recommendations and pricing:\n• How many guests will be traveling?\n• What is your estimated budget or travel style (e.g. boutique luxury, relaxed exploration, family)?`;
-          } else {
-            replyText = `Almost ready to plan your trip to ${updated.destination}! How many travelers will be joining, and do you have any specific activities or preferences in mind?`;
-          }
-
-          setMessages(prev => [
-            ...prev,
-            { role: 'ai', text: replyText }
-          ]);
-        }
+        await processPlannerEvaluation(trimmed, pendingAgentStep, pendingDestOptions, updatedHistory);
       }
     } catch (err) {
       setTyping(false);
@@ -2280,7 +2252,7 @@ export default function PlannerPage({ onMenuOpen }) {
         {
           role: 'ai',
           text: isAuthErr
-            ? 'You need to be logged in to generate bespoke itineraries. Redirecting to login...'
+            ? 'You need to be logged in to plan itineraries. Redirecting to login...'
             : (err.message || 'Sorry, I encountered an issue. Please try again.')
         },
       ]);
@@ -2295,8 +2267,15 @@ export default function PlannerPage({ onMenuOpen }) {
   }
 
   function handleReset() {
+    answeredMsgIdsRef.current.clear();
     setPlan(null);
     setAccumulatedReqs({ destination: destinationParam || null });
+    setPendingSuggestion(null);
+    setPendingAgentStep(null);
+    setPendingDestOptions([]);
+    setCustomDateInput('');
+    setCustomBudgetAmount('');
+    setCustomBudgetCurrency('');
     setMessages(INITIAL_MESSAGES);
     setError('');
   }
@@ -2470,44 +2449,186 @@ export default function PlannerPage({ onMenuOpen }) {
                       }}
                     >
                       <FormattedMessage text={msg.text} />
-                      {msg.suggestions && msg.suggestions.length > 0 && (
-                        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 7, marginTop: 10 }}>
-                          {msg.suggestions.map((sug, sIdx) => (
-                            <button
-                              key={sIdx}
-                              type="button"
-                              onClick={() => msg.isTimeChoice ? handleTimeChoice(sug, msg.pendingContext) : msg.isStayChoice ? handleStayChoice(sug, msg.pendingContext) : handleSelectDestinationSuggestion(sug, msg.pendingContext)}
-                              style={{
-                                display: 'inline-flex',
-                                alignItems: 'center',
-                                gap: 6,
-                                padding: '6px 12px',
-                                borderRadius: 20,
-                                border: '1px solid rgba(13,20,27,0.18)',
-                                backgroundColor: '#FFFFFF',
-                                color: '#0D141B',
-                                fontSize: '0.78rem',
-                                fontWeight: 600,
-                                cursor: 'pointer',
-                                transition: 'all 0.18s ease',
-                                boxShadow: '0 1px 3px rgba(0,0,0,0.05)',
-                              }}
-                              onMouseEnter={(e) => {
-                                e.currentTarget.style.backgroundColor = '#0D141B';
-                                e.currentTarget.style.color = '#FFFFFF';
-                                e.currentTarget.style.borderColor = '#0D141B';
-                              }}
-                              onMouseLeave={(e) => {
-                                e.currentTarget.style.backgroundColor = '#FFFFFF';
-                                e.currentTarget.style.color = '#0D141B';
-                                e.currentTarget.style.borderColor = 'rgba(13,20,27,0.18)';
-                              }}
-                            >
-                              <span>{sug}</span>
-                            </button>
-                          ))}
-                        </div>
-                      )}
+                      {((msg.suggestions && msg.suggestions.length > 0) || msg.isDateChoice || msg.showDatePicker || msg.showBudgetInput || msg.step === 'budget') && (() => {
+                        const isDisabled = Boolean(msg.answered) || idx < messages.length - 1;
+                        const defaultCurr = msg.homeCurrency || '';
+                        const chosenBudgetCurr = (customBudgetCurrency || defaultCurr).trim().toUpperCase();
+                        const numericBudget = Number(customBudgetAmount);
+                        const canSubmitBudget = !isDisabled && Boolean(customBudgetAmount) && Number.isFinite(numericBudget) && numericBudget > 0 && Boolean(chosenBudgetCurr);
+                        const submitBudgetFill = () => {
+                          if (!canSubmitBudget) return;
+                          const label = `${Math.round(numericBudget)} ${chosenBudgetCurr}`;
+                          handleOptionSelect(label, msg, idx, { isBudgetInput: true });
+                        };
+                        return (
+                          <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginTop: 10 }}>
+                            {msg.suggestions && msg.suggestions.length > 0 && (
+                              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 7 }}>
+                                {msg.suggestions.map((sug, sIdx) => {
+                                  const isChosen = Boolean(
+                                    msg.selectedOption &&
+                                    (msg.selectedOption === sug || msg.selectedOption.startsWith(`${sug} (`))
+                                  );
+                                  return (
+                                    <button
+                                      key={sIdx}
+                                      type="button"
+                                      disabled={isDisabled}
+                                      onClick={() => {
+                                        if (isDisabled) return;
+                                        handleOptionSelect(sug, msg, idx);
+                                      }}
+                                      style={{
+                                        display: 'inline-flex',
+                                        alignItems: 'center',
+                                        gap: 6,
+                                        padding: '6px 12px',
+                                        borderRadius: 20,
+                                        border: isChosen ? '1px solid #0D141B' : '1px solid rgba(13,20,27,0.18)',
+                                        backgroundColor: isChosen ? '#0D141B' : '#FFFFFF',
+                                        color: isChosen ? '#FFFFFF' : '#0D141B',
+                                        fontSize: '0.78rem',
+                                        fontWeight: 600,
+                                        cursor: isDisabled ? 'not-allowed' : 'pointer',
+                                        opacity: isDisabled && !isChosen ? 0.45 : 1,
+                                        transition: 'all 0.18s ease',
+                                        boxShadow: '0 1px 3px rgba(0,0,0,0.05)',
+                                        pointerEvents: isDisabled ? 'none' : 'auto',
+                                      }}
+                                      onMouseEnter={(e) => {
+                                        if (isDisabled) return;
+                                        e.currentTarget.style.backgroundColor = '#0D141B';
+                                        e.currentTarget.style.color = '#FFFFFF';
+                                        e.currentTarget.style.borderColor = '#0D141B';
+                                      }}
+                                      onMouseLeave={(e) => {
+                                        if (isDisabled) return;
+                                        e.currentTarget.style.backgroundColor = '#FFFFFF';
+                                        e.currentTarget.style.color = '#0D141B';
+                                        e.currentTarget.style.borderColor = 'rgba(13,20,27,0.18)';
+                                      }}
+                                    >
+                                      <span>{isChosen ? `✓ ${sug}` : sug}</span>
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            )}
+                            {(msg.isDateChoice || msg.showDatePicker) && !isDisabled && (
+                              <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginTop: 4, flexWrap: 'wrap' }}>
+                                <input
+                                  type="date"
+                                  min={getTodayIso()}
+                                  disabled={isDisabled}
+                                  value={customDateInput}
+                                  onChange={(e) => setCustomDateInput(e.target.value)}
+                                  style={{
+                                    padding: '5px 10px',
+                                    borderRadius: 10,
+                                    border: '1px solid rgba(13,20,27,0.2)',
+                                    backgroundColor: '#FFFFFF',
+                                    color: '#0D141B',
+                                    fontSize: '0.78rem',
+                                    fontFamily: 'inherit',
+                                  }}
+                                />
+                                <button
+                                  type="button"
+                                  disabled={isDisabled || !customDateInput}
+                                  onClick={() => customDateInput && handleOptionSelect(customDateInput, msg, idx, { isCalendarDate: true })}
+                                  style={{
+                                    padding: '6px 12px',
+                                    borderRadius: 10,
+                                    border: 'none',
+                                    backgroundColor: customDateInput && !isDisabled ? '#C4A15B' : 'rgba(13,20,27,0.12)',
+                                    color: customDateInput && !isDisabled ? '#FFFFFF' : '#6B7280',
+                                    fontSize: '0.76rem',
+                                    fontWeight: 600,
+                                    cursor: customDateInput && !isDisabled ? 'pointer' : 'not-allowed',
+                                  }}
+                                >
+                                  Use Date
+                                </button>
+                              </div>
+                            )}
+                            {(msg.showBudgetInput || msg.step === 'budget') && !isDisabled && (
+                              <div style={{ display: 'flex', alignItems: 'center', gap: 7, marginTop: 4, flexWrap: 'wrap' }}>
+                                <input
+                                  type="number"
+                                  min="1"
+                                  step="100"
+                                  disabled={isDisabled}
+                                  value={customBudgetAmount}
+                                  onChange={(e) => setCustomBudgetAmount(e.target.value)}
+                                  onKeyDown={(e) => {
+                                    if (e.key === 'Enter') {
+                                      e.preventDefault();
+                                      submitBudgetFill();
+                                    }
+                                  }}
+                                  placeholder="Enter budget (e.g. 5000)"
+                                  style={{
+                                    flex: '1 1 135px',
+                                    minWidth: 120,
+                                    padding: '6px 10px',
+                                    borderRadius: 10,
+                                    border: '1px solid rgba(13,20,27,0.2)',
+                                    backgroundColor: '#FFFFFF',
+                                    color: '#0D141B',
+                                    fontSize: '0.78rem',
+                                    fontFamily: 'inherit',
+                                    outline: 'none',
+                                  }}
+                                />
+                                <select
+                                  disabled={isDisabled}
+                                  value={chosenBudgetCurr}
+                                  onChange={(e) => setCustomBudgetCurrency(e.target.value)}
+                                  style={{
+                                    padding: '6px 8px',
+                                    borderRadius: 10,
+                                    border: '1px solid rgba(13,20,27,0.2)',
+                                    backgroundColor: '#FFFFFF',
+                                    color: '#0D141B',
+                                    fontSize: '0.76rem',
+                                    fontWeight: 600,
+                                    fontFamily: 'inherit',
+                                    outline: 'none',
+                                    cursor: 'pointer',
+                                  }}
+                                >
+                                  {!msg.homeCurrency && <option value="">Currency…</option>}
+                                  {msg.homeCurrency && !SUPPORTED_CURRENCY_OPTIONS.some((c) => c.code === msg.homeCurrency) && (
+                                    <option value={msg.homeCurrency}>{msg.homeCurrency}</option>
+                                  )}
+                                  {SUPPORTED_CURRENCY_OPTIONS.map((c) => (
+                                    <option key={c.code} value={c.code}>
+                                      {c.label}
+                                    </option>
+                                  ))}
+                                </select>
+                                <button
+                                  type="button"
+                                  disabled={!canSubmitBudget}
+                                  onClick={submitBudgetFill}
+                                  style={{
+                                    padding: '6px 12px',
+                                    borderRadius: 10,
+                                    border: 'none',
+                                    backgroundColor: canSubmitBudget ? '#C4A15B' : 'rgba(13,20,27,0.12)',
+                                    color: canSubmitBudget ? '#FFFFFF' : '#6B7280',
+                                    fontSize: '0.76rem',
+                                    fontWeight: 600,
+                                    cursor: canSubmitBudget ? 'pointer' : 'not-allowed',
+                                  }}
+                                >
+                                  Use Budget
+                                </button>
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })()}
                     </div>
                   </div>
                 );
@@ -2640,24 +2761,24 @@ export default function PlannerPage({ onMenuOpen }) {
             <button
               type="submit"
               aria-label="Send query"
-              disabled={!query.trim() || loading}
+              disabled={!query.trim() || loading || typing}
               style={{
-                background: (query.trim() && !loading) ? '#0D141B' : 'transparent',
-                border: (query.trim() && !loading) ? 'none' : '1.5px solid rgba(13,20,27,0.18)',
-                color: (query.trim() && !loading) ? '#FFFFFF' : '#969696',
+                background: (query.trim() && !loading && !typing) ? '#0D141B' : 'transparent',
+                border: (query.trim() && !loading && !typing) ? 'none' : '1.5px solid rgba(13,20,27,0.18)',
+                color: (query.trim() && !loading && !typing) ? '#FFFFFF' : '#969696',
                 borderRadius: '50%',
                 width: 32,
                 height: 32,
                 display: 'flex',
                 alignItems: 'center',
                 justifyContent: 'center',
-                cursor: (query.trim() && !loading) ? 'pointer' : 'not-allowed',
+                cursor: (query.trim() && !loading && !typing) ? 'pointer' : 'not-allowed',
                 flexShrink: 0,
                 transition: 'all 0.2s',
                 padding: 0,
               }}
             >
-              {loading ? <Spinner size={14} color="#FFFFFF" /> : <ArrowRight />}
+              {(loading || typing) ? <Spinner size={14} color="#FFFFFF" /> : <ArrowRight />}
             </button>
           </form>
 
@@ -2826,7 +2947,7 @@ export default function PlannerPage({ onMenuOpen }) {
               >
                 {hasExplicitDestination
                   ? (destinationParam ? 'Selected Destination' : 'Active Destination')
-                  : 'Bespoke Journeys'}
+                  : 'Custom Journeys'}
               </p>
               <h2
                 style={{

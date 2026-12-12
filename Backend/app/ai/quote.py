@@ -44,7 +44,7 @@ def generate_quote(
         {"role": "system", "content": system_prompt},
         {
             "role": "user",
-            "content": f"Itinerary:\n{json.dumps(itinerary, indent=2)}\n\nGroup Size: {group_size}\nMarkup Percentage: {markup_percentage}%\nCurrency: {currency}" + (f"\nBudget: {budget}" if budget else "")
+            "content": f"Itinerary:\n{json.dumps(itinerary, indent=2, default=str)}\n\nGroup Size: {group_size}\nMarkup Percentage: {markup_percentage}%\nCurrency: {currency}" + (f"\nBudget: {budget}" if budget else "")
         }
     ]
 
@@ -61,6 +61,11 @@ def generate_quote(
     if not isinstance(data, dict):
         data = {}
 
+    default_base_by_curr = {
+        "INR": 35000, "JPY": 250000, "IDR": 15000000, "KRW": 1800000,
+        "VND": 25000000, "LKR": 120000, "THB": 35000, "AED": 7500,
+        "SAR": 7500, "QAR": 7500, "MYR": 8000,
+    }
     raw_base_costs = data.get("base_costs") if isinstance(data.get("base_costs"), dict) else {}
     total_base = (
         raw_base_costs.get("total_base")
@@ -70,7 +75,7 @@ def generate_quote(
             + (raw_base_costs.get("activities") or 0)
         )
         or data.get("base_cost")
-        or (round(budget * 0.9, 2) if budget else 2000)
+        or (round(budget * 0.9, 2) if budget else default_base_by_curr.get((currency or "USD").upper(), 2000))
     )
 
     duration_days = max(len(itinerary), 1)

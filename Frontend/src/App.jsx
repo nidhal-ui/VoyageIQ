@@ -14,6 +14,7 @@ import TravelerTripDetailPage from './pages/TravelerTripDetailPage';
 import ReviewPage from './pages/ReviewPage';
 import ProfilePage from './pages/ProfilePage';
 import PreferencesOnboardingPage from './pages/PreferencesOnboardingPage';
+import AdminDashboardPage from './pages/AdminDashboardPage';
 // Organizer pages
 import OrganizerDashboard from './pages/organizer/OrganizerDashboard';
 import ClientsPage from './pages/organizer/ClientsPage';
@@ -97,6 +98,7 @@ function AppRoutes() {
         <Route path="/profile"                element={<ProtectedRoute><ProfilePage         onMenuOpen={() => setMenuOpen(true)} /></ProtectedRoute>} />
         <Route path="/onboarding"             element={<ProtectedRoute><PreferencesOnboardingPage onMenuOpen={() => setMenuOpen(true)} /></ProtectedRoute>} />
         <Route path="/preferences"            element={<ProtectedRoute><PreferencesOnboardingPage onMenuOpen={() => setMenuOpen(true)} /></ProtectedRoute>} />
+        <Route path="/admin"                  element={<AdminDashboardPage />} />
 
         {/* Organizer routes */}
         <Route path="/organizer"                            element={<ProtectedRoute role="organizer"><OrganizerDashboard /></ProtectedRoute>} />

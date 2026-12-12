@@ -9,6 +9,7 @@ be found and confirmed with the user ("Did you mean one of these?").
 import logging
 import os
 import re
+import time
 from typing import Any
 
 import httpx
@@ -17,6 +18,17 @@ logger = logging.getLogger(__name__)
 
 _PLACES_TEXT_SEARCH_URL = "https://places.googleapis.com/v1/places:searchText"
 _PLACES_AUTOCOMPLETE_URL = "https://places.googleapis.com/v1/places:autocomplete"
+_RESOLVE_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+_RESOLVE_CACHE_TTL_SEC = 600
+_IGNORED_POI_TYPES = {
+    "gas_station", "bus_station", "atm", "bank", "pharmacy", "hospital",
+    "supermarket", "convenience_store", "car_repair", "car_wash", "laundry",
+    "parking", "post_office", "police",
+}
+_IGNORED_POI_KEYWORDS = (
+    "indian oil", "indianoil", "bharat petroleum", "hp petrol", "petrol pump",
+    "oil pump", "fuel station", "ksrtc", "bus stand", "atm ",
+)
 _RESOLVE_FIELD_MASK = (
     "places.id,"
     "places.displayName,"
@@ -129,6 +141,17 @@ def _search_google_places(query: str, max_results: int = 5) -> list[dict]:
         return []
 
 
+def _is_non_destination_poi(raw_place: dict | None, label: str) -> bool:
+    low = (label or "").lower()
+    if any(k in low for k in _IGNORED_POI_KEYWORDS):
+        return True
+    if raw_place:
+        place_types = set(raw_place.get("types") or [])
+        if place_types & _IGNORED_POI_TYPES:
+            return True
+    return False
+
+
 def resolve_destination(raw_text: str) -> dict[str, Any]:
     """
     Resolve a user's destination query against live Google Places API.
@@ -137,7 +160,7 @@ def resolve_destination(raw_text: str) -> dict[str, Any]:
     """
     cleaned = _clean_query(raw_text)
     # Never resolve empty strings or long conversational sentences
-    if not cleaned or len(cleaned.split()) > 5:
+    if not cleaned or len(cleaned.split()) > 10:
         return {
             "canonical": None,
             "did_you_mean": None,
@@ -146,6 +169,10 @@ def resolve_destination(raw_text: str) -> dict[str, Any]:
             "confidence": 0.0,
             "original_query": raw_text,
         }
+
+    cached = _RESOLVE_CACHE.get(cleaned)
+    if cached and (time.time() - cached[0]) < _RESOLVE_CACHE_TTL_SEC:
+        return {**cached[1], "original_query": raw_text}
 
     raw_places = _search_google_places(raw_text.strip(), max_results=5)
     autocomplete_labels = _autocomplete_google_places(raw_text.strip(), max_results=5)
@@ -165,7 +192,9 @@ def resolve_destination(raw_text: str) -> dict[str, Any]:
     # Put TextSearch matches first (better for phonetic spacing/typos like "paal velicham" -> "Palvelicham")
     for p in raw_places:
         label = _format_place_label(p)
-        if label and label.lower() not in seen_lower:
+        if not label or _is_non_destination_poi(p, label):
+            continue
+        if label.lower() not in seen_lower:
             seen_lower.add(label.lower())
             suggestions.append(label)
         if len(suggestions) >= 5:
@@ -174,25 +203,29 @@ def resolve_destination(raw_text: str) -> dict[str, Any]:
     for lbl in autocomplete_labels:
         if len(suggestions) >= 5:
             break
-        if lbl and lbl.lower() not in seen_lower:
+        if not lbl or _is_non_destination_poi(None, lbl):
+            continue
+        if lbl.lower() not in seen_lower:
             seen_lower.add(lbl.lower())
             suggestions.append(lbl)
 
-    top_label = suggestions[0]
-    top_display = (
-        ((raw_places[0].get("displayName") or {}).get("text") or "").strip().lower()
-        if raw_places
-        else top_label.split(",")[0].strip().lower()
-    )
+    if not suggestions:
+        suggestions = [
+            _format_place_label(p) for p in raw_places[:3] if _format_place_label(p)
+        ] or autocomplete_labels[:3]
 
-    # Prompt "Did you mean...?" whenever there are multiple options or input isn't an exact canonical match
+    top_label = suggestions[0]
+    top_display = top_label.split(",")[0].strip().lower()
+
+    # Always show Google Places options unless the user already picked/typed
+    # the exact full canonical match (or there is only 1 exact match).
     already_full_match = (
         cleaned == top_label.lower()
         or (len(suggestions) == 1 and cleaned == top_display)
     )
 
     if already_full_match:
-        return {
+        result = {
             "canonical": top_label,
             "did_you_mean": None,
             "suggestions": suggestions,
@@ -200,15 +233,18 @@ def resolve_destination(raw_text: str) -> dict[str, Any]:
             "confidence": 1.0,
             "original_query": raw_text,
         }
+    else:
+        result = {
+            "canonical": top_label,
+            "did_you_mean": top_label,
+            "suggestions": suggestions,
+            "is_typo": True,
+            "confidence": 0.85,
+            "original_query": raw_text,
+        }
 
-    return {
-        "canonical": top_label,
-        "did_you_mean": top_label,
-        "suggestions": suggestions,
-        "is_typo": True,
-        "confidence": 0.85,
-        "original_query": raw_text,
-    }
+    _RESOLVE_CACHE[cleaned] = (time.time(), result)
+    return result
 
 
 def suggest_destinations(query: str) -> list[str]:

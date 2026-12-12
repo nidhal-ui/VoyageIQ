@@ -140,3 +140,33 @@ def get_optional_current_user(
         return None
 
     return db.query(models.Agent).filter(models.Agent.id == user_id).first()
+
+
+def get_admin_user(
+    credentials: HTTPAuthorizationCredentials = Depends(_bearer_scheme),
+) -> str:
+    """
+    Validate an isolated Admin JWT token (``scope == 'admin'``).
+    Completely independent of Traveler / Curator ``Agent`` accounts.
+    """
+    import os
+    _unauthorized = HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="Admin authentication required.",
+        headers={"WWW-Authenticate": "Bearer"},
+    )
+    try:
+        payload = decode_access_token(credentials.credentials)
+    except ValueError:
+        raise _unauthorized
+
+    if payload.get("scope") != "admin":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Administrator token required.",
+        )
+
+    configured_user = (os.getenv("ADMIN_USERNAME") or "").strip()
+    if not configured_user or payload.get("sub") != configured_user:
+        raise _unauthorized
+    return configured_user

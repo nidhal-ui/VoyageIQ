@@ -100,14 +100,11 @@ def test_primary_returns_unknown_error(provider, mock_genai_client):
     assert entry1.failure_category["text"] == FailureCategory.GENERATION_FAILURE
 
 def test_count_tokens(provider, mock_genai_client):
-    mock_response = MagicMock()
-    mock_response.total_tokens = 42
-    mock_genai_client.models.count_tokens.return_value = mock_response
-    count = provider.count_tokens([{"role": "user", "content": "hi"}])
-    assert count == 42
+    count = provider.count_tokens([{"role": "user", "content": "this is a 32-character test string"}])
+    # Zero-latency local heuristic: max(1, len(text) // 4) -> 34 // 4 = 8
+    assert count == 8
 
 def test_count_tokens_fallback(provider, mock_genai_client):
-    mock_genai_client.models.count_tokens.side_effect = Exception("API error")
     count = provider.count_tokens([{"role": "user", "content": "this is a test content"}])
     # Length of "this is a test content" is 22. 22 // 4 = 5
     assert count == 5

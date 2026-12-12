@@ -66,14 +66,13 @@ def _make_prefs(**kwargs):
 
 
 def _make_recommender():
-    """Create a TFIDFRecommender fitted on a small test corpus."""
-    # We don't want to depend on the real dataset in unit tests.
-    rec = TFIDFRecommender.__new__(TFIDFRecommender)
-    rec.max_features = 5000
-    rec.dataset_path = "NONEXISTENT"
-    rec.vectorizer = None
-    rec._is_fitted = False
-    rec._fit_placeholder()
+    """Create an isolated TFIDFRecommender backed by an in-memory travel corpus."""
+    rec = TFIDFRecommender(max_features=5000)
+    rec._load_live_db_corpus = lambda: [
+        "beach tropical spa resort island coastline relaxation",
+        "mountain hiking camping trail outdoor nature valley",
+        "city museum art gallery dining cultural tour",
+    ]
     return rec
 
 
@@ -184,11 +183,10 @@ class TestTFIDFRecommenderScoring:
         assert s1 == s2
 
     def test_score_unknown_vocabulary(self):
-        """Words entirely outside the vocabulary should still produce a score (possibly 0)."""
+        """Disjoint vocabulary between query and candidate should produce 0 cosine similarity."""
         rec = _make_recommender()
-        scores = rec.score("xyzzyplugh frobozz", ["xyzzyplugh frobozz"])
+        scores = rec.score("xyzzyplugh", ["frobozz"])
         assert len(scores) == 1
-        # Out-of-vocabulary terms produce 0 cosine similarity
         assert scores[0] == pytest.approx(0.0, abs=1e-6)
 
 

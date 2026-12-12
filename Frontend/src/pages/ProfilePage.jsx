@@ -1,10 +1,18 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { PageShell, Logo, Hamburger, PrimaryButton, Spinner, ErrorBanner } from '../components/NavElements';
 import { OrgSidebar } from './organizer/OrganizerLayout';
 import { useCuratorTheme } from '../context/CuratorThemeContext';
 import { useAuth } from '../context/AuthContext';
 import { userApi, clientsApi, tripsApi, reviewsApi } from '../services/organizerService';
+import { resolveDestination } from '../services/plannerService';
+import {
+  inferCurrencyFromLocation,
+  formatCurrencyAmount,
+  getCurrencySymbol,
+  getCurrencyLabel,
+  getBudgetTiersForCurrency,
+} from '../utils/locationCurrency';
 import { 
   Sparkles, 
   Inbox, 
@@ -104,15 +112,21 @@ export default function ProfilePage({ onMenuOpen }) {
   const [formData, setFormData] = useState({
     name: '',
     email: '',
+    home_location: '',
+    home_currency: null,
     travel_style: 'Luxury Boutique',
     budget: '',
     preferred_activities: '',
     preferred_destination_types: '',
     agency_name: 'VoyageIQ Concierge Studio',
-    specialties: 'Luxury Escapes, Alpine Chalets, Cultural Immersion, Bespoke Pacing',
+    specialties: 'Luxury Escapes, Alpine Chalets, Cultural Immersion, Custom Pacing',
     commission_rate: '12',
-    bio: 'Curating unique bespoke travel experiences tailored to the rhythm of the spirit. Specializing in high-touch alpine retreats, Mediterranean charters, and private cultural access.'
+    bio: 'Designing thoughtful travel itineraries tailored to each traveler pace. Specializing in alpine retreats, coastal getaways, and cultural city stays.'
   });
+
+  const [locationSuggestions, setLocationSuggestions] = useState([]);
+  const [resolvingLocation, setResolvingLocation] = useState(false);
+  const homeLocationInputRef = useRef(null);
 
   // LinkedIn-style activities state
   const [activitiesList, setActivitiesList] = useState([]);
@@ -131,7 +145,7 @@ export default function ProfilePage({ onMenuOpen }) {
         setLoading(true);
         if (isOrganizer) {
           const [meData, clientsData, tripsData, queueData, analyticsData] = await Promise.all([
-            userApi.getMe().catch(() => ({ name: user?.name || 'Travel Concierge', email: user?.email || '' })),
+            userApi.getMe().catch(() => ({ name: user?.name || 'Travel Organizer', email: user?.email || '' })),
             clientsApi.list().catch(() => []),
             tripsApi.list().catch(() => []),
             tripsApi.getQueue().catch(() => []),
@@ -140,16 +154,16 @@ export default function ProfilePage({ onMenuOpen }) {
 
           setProfile(meData);
           setOrganizerStats({
-            clientsCount: clientsData.length || 6,
-            tripsCount: tripsData.length || 8,
+            clientsCount: clientsData.length || 0,
+            tripsCount: tripsData.length || 0,
             queueCount: queueData.length || 0,
-            avgRating: analyticsData?.average_rating ? Number(analyticsData.average_rating).toFixed(1) : '4.9',
-            totalReviews: analyticsData?.total_reviews || 14
+            avgRating: analyticsData?.average_rating ? Number(analyticsData.average_rating).toFixed(1) : '—',
+            totalReviews: analyticsData?.total_reviews || 0
           });
 
           setFormData(prev => ({
             ...prev,
-            name: meData.name || user?.name || 'Travel Concierge',
+            name: meData.name || user?.name || 'Travel Organizer',
             email: meData.email || user?.email || '',
           }));
         } else {
@@ -175,10 +189,14 @@ export default function ProfilePage({ onMenuOpen }) {
           setActivitiesList(acts);
           setSelectedDestTypes(dTypes);
 
+          const savedHomeLoc = prefData?.home_location || '';
+          const savedHomeCurr = prefData?.home_currency || (savedHomeLoc ? (inferCurrencyFromLocation(savedHomeLoc).currency || 'USD') : null);
           setFormData(prev => ({
             ...prev,
             name: meData.name || user?.name || '',
             email: meData.email || user?.email || '',
+            home_location: savedHomeLoc,
+            home_currency: savedHomeCurr,
             travel_style: prefData?.travel_style || 'Luxury Boutique',
             budget: prefData?.budget !== null && prefData?.budget !== undefined ? String(prefData.budget) : '5500',
             preferred_activities: acts.join(', '),
@@ -244,14 +262,30 @@ export default function ProfilePage({ onMenuOpen }) {
           if (updateUser) updateUser({ name: trimmedName });
         }
 
+        const cleanHome = (formData.home_location || '').trim();
+        const inferredHome = inferCurrencyFromLocation(cleanHome);
+        const resolvedCurr = cleanHome
+          ? (formData.home_currency && (inferredHome.matched || formData.home_currency !== 'USD')
+            ? formData.home_currency
+            : (inferredHome.matched ? inferredHome.currency : null))
+          : null;
+
         const prefPayload = {
           travel_style: formData.travel_style,
           budget: formData.budget ? parseFloat(formData.budget) : null,
           preferred_activities: activitiesList.join(', '),
-          preferred_destination_types: selectedDestTypes.join(', ')
+          preferred_destination_types: selectedDestTypes.join(', '),
+          home_location: cleanHome || null,
+          home_currency: resolvedCurr,
         };
         const newPrefs = await userApi.setPreferences(prefPayload);
         setPreferences(newPrefs);
+        setLocationSuggestions([]);
+        setFormData(prev => ({
+          ...prev,
+          home_location: newPrefs?.home_location || '',
+          home_currency: newPrefs?.home_currency || null,
+        }));
         setProfile(prev => ({ ...(prev || {}), name: trimmedName }));
       } else {
         if (trimmedName && trimmedName !== (profile?.name || user?.name)) {
@@ -284,6 +318,91 @@ export default function ProfilePage({ onMenuOpen }) {
       setDeletingAccount(false);
     }
   }
+
+  function handleHomeLocationChange(rawValue, canonicalOverride = null) {
+    const val = canonicalOverride !== null ? canonicalOverride : rawValue;
+    const trimmed = String(val || '').trim();
+    if (!trimmed) {
+      setFormData(prev => ({ ...prev, home_location: val, home_currency: null }));
+      return;
+    }
+    const inferred = inferCurrencyFromLocation(trimmed);
+    setFormData(prev => ({
+      ...prev,
+      home_location: val,
+      home_currency: inferred.currency || 'USD',
+    }));
+  }
+
+  async function handleLookupHomeLocation() {
+    const q = (formData.home_location || '').trim();
+    if (q.length < 2) {
+      setLocationSuggestions([]);
+      return;
+    }
+    setResolvingLocation(true);
+    try {
+      const res = await resolveDestination(q);
+      const list = [];
+      if (res?.canonical) list.push(res.canonical);
+      if (Array.isArray(res?.candidates)) {
+        res.candidates.forEach((c) => {
+          const name = typeof c === 'string' ? c : (c.canonical || c.name || c.description);
+          if (name && !list.includes(name)) list.push(name);
+        });
+      }
+      setLocationSuggestions(list.slice(0, 5));
+    } catch {
+      setLocationSuggestions([]);
+    } finally {
+      setResolvingLocation(false);
+    }
+  }
+
+  function handleCancelEditing() {
+    setIsEditing(false);
+    setLocationSuggestions([]);
+    setError('');
+    if (!isOrganizer) {
+      const acts = preferences?.preferred_activities
+        ? preferences.preferred_activities.split(',').map(s => s.trim()).filter(Boolean)
+        : [];
+      const dTypes = preferences?.preferred_destination_types
+        ? preferences.preferred_destination_types.split(',').map(s => s.trim()).filter(Boolean)
+        : [];
+      setActivitiesList(acts);
+      setSelectedDestTypes(dTypes);
+      const savedHomeLoc = preferences?.home_location || '';
+      const savedHomeCurr = preferences?.home_currency || (savedHomeLoc ? (inferCurrencyFromLocation(savedHomeLoc).currency || 'USD') : null);
+      setFormData(prev => ({
+        ...prev,
+        name: profile?.name || user?.name || '',
+        email: profile?.email || user?.email || '',
+        home_location: savedHomeLoc,
+        home_currency: savedHomeCurr,
+        travel_style: preferences?.travel_style || 'Luxury Boutique',
+        budget: preferences?.budget !== null && preferences?.budget !== undefined ? String(preferences.budget) : '5500',
+        preferred_activities: acts.join(', '),
+        preferred_destination_types: dTypes.join(', '),
+      }));
+    }
+  }
+
+  function handleStartEditHomeLocation() {
+    setIsEditing(true);
+    setTimeout(() => {
+      if (homeLocationInputRef.current) {
+        homeLocationInputRef.current.focus();
+      }
+    }, 60);
+  }
+
+  const activeCurrency = formData.home_currency || 'USD';
+  const activeCurrencySymbol = getCurrencySymbol(activeCurrency);
+  const dynamicBudgetPresets = getBudgetTiersForCurrency(formData.home_currency || null).map((t) => ({
+    label: formatCurrencyAmount(t.id, activeCurrency),
+    value: t.id,
+  }));
 
   const inputStyle = {
     width: '100%', boxSizing: 'border-box',
@@ -913,7 +1032,7 @@ export default function ProfilePage({ onMenuOpen }) {
             <div style={{ display: 'flex', alignItems: 'center', gap: 10, paddingTop: 12 }}>
               <button
                 type="button"
-                onClick={() => setIsEditing(!isEditing)}
+                onClick={() => (isEditing ? handleCancelEditing() : setIsEditing(true))}
                 style={{
                   display: 'inline-flex', alignItems: 'center', gap: 6,
                   padding: '9px 20px', borderRadius: 9999,
@@ -1002,9 +1121,154 @@ export default function ProfilePage({ onMenuOpen }) {
                       )}
                     </div>
                   </div>
+
+                  {/* Home Location & Local Currency (Optional) */}
+                  <div style={{ paddingTop: 14, borderTop: '1px solid rgba(13,20,27,0.06)' }}>
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 6, gap: 10, flexWrap: 'wrap' }}>
+                      <label style={{ fontSize: '0.75rem', color: '#6b7280', fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                        <MapPin size={13} color="#C4A15B" />
+                        Home Location & Local Currency (Optional)
+                      </label>
+                      {isEditing && formData.home_location?.trim() && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            handleHomeLocationChange('');
+                            setLocationSuggestions([]);
+                          }}
+                          style={{
+                            display: 'inline-flex', alignItems: 'center', gap: 4,
+                            padding: '4px 10px', borderRadius: 9999,
+                            backgroundColor: 'rgba(220,38,38,0.08)', color: '#B91C1C',
+                            border: 'none', fontSize: '0.72rem', fontWeight: 600, cursor: 'pointer',
+                          }}
+                        >
+                          <X size={12} /> Remove location
+                        </button>
+                      )}
+                    </div>
+
+                    {isEditing ? (
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                          <input
+                            ref={homeLocationInputRef}
+                            type="text"
+                            value={formData.home_location}
+                            onChange={e => handleHomeLocationChange(e.target.value)}
+                            onKeyDown={e => {
+                              if (e.key === 'Enter') {
+                                e.preventDefault();
+                                handleLookupHomeLocation();
+                              }
+                            }}
+                            style={{ ...inputStyle, flex: '1 1 240px' }}
+                            placeholder="e.g. Kochi, India · London, UK · New York, USA (or leave blank)"
+                          />
+                          <button
+                            type="button"
+                            onClick={handleLookupHomeLocation}
+                            disabled={resolvingLocation || (formData.home_location || '').trim().length < 2}
+                            style={{
+                              padding: '10px 16px',
+                              borderRadius: 10,
+                              border: '1px solid rgba(13,20,27,0.16)',
+                              backgroundColor: '#0D141B',
+                              color: '#F2EBE4',
+                              fontSize: '0.78rem',
+                              fontWeight: 600,
+                              cursor: resolvingLocation || (formData.home_location || '').trim().length < 2 ? 'default' : 'pointer',
+                              opacity: (formData.home_location || '').trim().length < 2 ? 0.5 : 1,
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                              gap: 6,
+                            }}
+                          >
+                            {resolvingLocation ? <Spinner size={12} color="#F2EBE4" /> : <Globe size={13} />}
+                            Verify
+                          </button>
+                        </div>
+
+                        {locationSuggestions.length > 0 && (
+                          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+                            {locationSuggestions.map((cand) => (
+                              <button
+                                key={cand}
+                                type="button"
+                                onClick={() => {
+                                  handleHomeLocationChange(cand, cand);
+                                  setLocationSuggestions([]);
+                                }}
+                                style={{
+                                  display: 'inline-flex', alignItems: 'center', gap: 5,
+                                  padding: '5px 12px', borderRadius: 9999,
+                                  backgroundColor: 'rgba(13,20,27,0.06)',
+                                  color: '#0D141B',
+                                  border: '1px solid rgba(13,20,27,0.12)',
+                                  fontSize: '0.74rem', fontWeight: 600, cursor: 'pointer',
+                                }}
+                              >
+                                <MapPin size={11} color="#C4A15B" />
+                                {cand}
+                              </button>
+                            ))}
+                          </div>
+                        )}
+
+                        <span style={{ fontSize: '0.74rem', color: formData.home_location?.trim() ? '#065F46' : '#6b7280', fontWeight: 500 }}>
+                          {formData.home_location?.trim()
+                            ? `Local currency set to ${getCurrencyLabel(activeCurrency)} (${activeCurrency}) — planner budgets and recommendations adapt automatically.`
+                            : 'Leave blank to skip home location. Budgets stay multi-currency in the planner.'}
+                        </span>
+                      </div>
+                    ) : formData.home_location?.trim() ? (
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 10 }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+                          <span style={{ fontSize: '0.94rem', fontWeight: 700, color: '#0D141B' }}>
+                            {formData.home_location}
+                          </span>
+                          <span style={{
+                            fontSize: '0.73rem', fontWeight: 700, padding: '3px 10px',
+                            borderRadius: 9999, backgroundColor: 'rgba(16,185,129,0.12)', color: '#065F46',
+                          }}>
+                            {getCurrencyLabel(activeCurrency)} ({activeCurrency})
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={handleStartEditHomeLocation}
+                          style={{
+                            background: 'none', border: '1px solid rgba(13,20,27,0.14)', borderRadius: 9999,
+                            padding: '5px 12px', fontSize: '0.74rem', fontWeight: 600, color: '#0D141B',
+                            cursor: 'pointer', display: 'inline-flex', alignItems: 'center', gap: 5,
+                          }}
+                        >
+                          <Edit3 size={12} /> Change Location
+                        </button>
+                      </div>
+                    ) : (
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 10 }}>
+                        <span style={{ fontSize: '0.84rem', color: '#6b7280' }}>
+                          Not added yet — add your home city to auto-localize budgets and see nearby trip picks.
+                        </span>
+                        <button
+                          type="button"
+                          onClick={handleStartEditHomeLocation}
+                          style={{
+                            display: 'inline-flex', alignItems: 'center', gap: 5,
+                            padding: '6px 14px', borderRadius: 9999,
+                            backgroundColor: '#0D141B', color: '#F2EBE4',
+                            border: 'none', fontSize: '0.76rem', fontWeight: 600, cursor: 'pointer',
+                          }}
+                        >
+                          <Plus size={13} /> Add Home Location
+                        </button>
+                      </div>
+                    )}
+                  </div>
                 </div>
 
-                {/* Card 2: Travel DNA & Preferences */}
+                {/* Card 2: Travel Style & Preferences */}
                 <div style={{
                   backgroundColor: '#FFFFFF', borderRadius: 20,
                   border: '1px solid rgba(13,20,27,0.08)', padding: '24px 28px',
@@ -1013,7 +1277,7 @@ export default function ProfilePage({ onMenuOpen }) {
                   <div style={{ display: 'flex', alignItems: 'center', gap: 8, paddingBottom: 10, borderBottom: '1px solid rgba(13,20,27,0.06)' }}>
                     <Compass size={16} color="#C4A15B" />
                     <h2 style={{ fontSize: '1.05rem', fontWeight: 700, color: '#0D141B', margin: 0 }}>
-                      Travel DNA & Bespoke Preferences
+                      Travel Style & Preferences
                     </h2>
                   </div>
 
@@ -1062,12 +1326,12 @@ export default function ProfilePage({ onMenuOpen }) {
                   {/* Target Budget */}
                   <div>
                     <label style={{ display: 'block', fontSize: '0.76rem', color: '#6b7280', marginBottom: 6, fontWeight: 600 }}>
-                      Target Budget (USD)
+                      Target Budget ({activeCurrency}{formData.home_location?.trim() ? ' · Local' : ' · Default'})
                     </label>
                     {isEditing ? (
                       <div>
                         <div style={{ display: 'flex', gap: 6, marginBottom: 8, flexWrap: 'wrap' }}>
-                          {BUDGET_PRESETS.map(preset => {
+                          {dynamicBudgetPresets.map(preset => {
                             const isSelected = String(formData.budget) === String(preset.value);
                             return (
                               <button
@@ -1090,21 +1354,21 @@ export default function ProfilePage({ onMenuOpen }) {
                           })}
                         </div>
                         <div style={{ position: 'relative' }}>
-                          <span style={{ position: 'absolute', left: 14, top: '50%', transform: 'translateY(-50%)', fontWeight: 700, color: '#9ca3af', fontSize: '0.88rem' }}>$</span>
+                          <span style={{ position: 'absolute', left: 14, top: '50%', transform: 'translateY(-50%)', fontWeight: 700, color: '#9ca3af', fontSize: '0.88rem' }}>{activeCurrencySymbol.trim()}</span>
                           <input
                             type="number"
                             min="0"
                             step="100"
                             value={formData.budget}
                             onChange={e => setFormData({ ...formData, budget: e.target.value })}
-                            style={{ ...inputStyle, paddingLeft: 30 }}
+                            style={{ ...inputStyle, paddingLeft: activeCurrencySymbol.trim().length > 2 ? 56 : 30 }}
                             placeholder="e.g. 5500"
                           />
                         </div>
                       </div>
                     ) : (
                       <p style={{ margin: 0, fontSize: '0.94rem', fontWeight: 700, color: '#0D141B' }}>
-                        {formData.budget ? `$${Number(formData.budget).toLocaleString()} USD` : 'Not set'}
+                        {formData.budget ? `${formatCurrencyAmount(formData.budget, activeCurrency)} ${activeCurrency}` : 'Not set'}
                       </p>
                     )}
                   </div>
@@ -1330,7 +1594,7 @@ export default function ProfilePage({ onMenuOpen }) {
                     <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 10, paddingTop: 14, borderTop: '1px solid rgba(13,20,27,0.08)' }}>
                       <button
                         type="button"
-                        onClick={() => setIsEditing(false)}
+                        onClick={handleCancelEditing}
                         style={{
                           padding: '9px 18px', borderRadius: 9999,
                           background: 'transparent', border: '1px solid #d1d5db',
@@ -1361,7 +1625,7 @@ export default function ProfilePage({ onMenuOpen }) {
                   <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 14 }}>
                     <ShieldCheck size={18} color="#C4A15B" />
                     <h3 style={{ fontSize: '0.98rem', fontWeight: 700, color: '#0D141B', margin: 0 }}>
-                      VoyageIQ Atelier Identity
+                      Traveler Account Summary
                     </h3>
                   </div>
 
@@ -1370,8 +1634,8 @@ export default function ProfilePage({ onMenuOpen }) {
                       display: 'flex', alignItems: 'center', justifyContent: 'space-between',
                       padding: '10px 14px', borderRadius: 12, backgroundColor: 'rgba(13,20,27,0.03)'
                     }}>
-                      <span style={{ fontSize: '0.78rem', color: '#6b7280', fontWeight: 500 }}>Membership Tier</span>
-                      <span style={{ fontSize: '0.78rem', fontWeight: 700, color: '#0D141B' }}>Explorer Personal Atelier</span>
+                      <span style={{ fontSize: '0.78rem', color: '#6b7280', fontWeight: 500 }}>Account Type</span>
+                      <span style={{ fontSize: '0.78rem', fontWeight: 700, color: '#0D141B' }}>VoyageIQ Traveler</span>
                     </div>
 
                     <div style={{
@@ -1386,8 +1650,8 @@ export default function ProfilePage({ onMenuOpen }) {
                       display: 'flex', alignItems: 'center', justifyContent: 'space-between',
                       padding: '10px 14px', borderRadius: 12, backgroundColor: 'rgba(13,20,27,0.03)'
                     }}>
-                      <span style={{ fontSize: '0.78rem', color: '#6b7280', fontWeight: 500 }}>Curator Access</span>
-                      <span style={{ fontSize: '0.78rem', fontWeight: 700, color: '#0D141B' }}>Active Bespoke Matching</span>
+                      <span style={{ fontSize: '0.78rem', color: '#6b7280', fontWeight: 500 }}>Trip Planning</span>
+                      <span style={{ fontSize: '0.78rem', fontWeight: 700, color: '#0D141B' }}>Personalized Matching</span>
                     </div>
                   </div>
                 </div>

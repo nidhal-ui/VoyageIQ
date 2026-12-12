@@ -48,6 +48,13 @@ class CloudflareWorkersAIProvider:
         self.last_error: Optional[str] = None
         self.last_failure_at: float = 0.0
         self.last_success_at: float = 0.0
+        self.session_usage: Dict[str, int] = {
+            "requests": 0,
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "total_tokens": 0,
+        }
+        self.last_probe: Optional[Dict[str, Any]] = None
 
         self._load_pools()
 
@@ -87,6 +94,59 @@ class CloudflareWorkersAIProvider:
                 ["@cf/meta/llama-3.1-8b-instruct-fast", "@cf/meta/llama-3.2-3b-instruct"]
             ),
         }
+
+    def probe_status(self) -> Dict[str, Any]:
+        """Verify Cloudflare Workers AI credentials and check today's Neurons usage if permitted."""
+        if not self.is_configured():
+            return {"ok": False, "error": "CLOUDFLARE_ACCOUNT_ID or CLOUDFLARE_API_TOKEN not configured"}
+        headers = {
+            "Authorization": f"Bearer {self.api_key if hasattr(self, 'api_key') else self.api_token}",
+            "Content-Type": "application/json",
+        }
+        probe_res: Dict[str, Any] = {
+            "ok": False,
+            "daily_neuron_limit": 10000,
+            "neurons_used_today": None,
+            "checked_at": time.time(),
+        }
+        try:
+            with httpx.Client(timeout=10.0) as client:
+                verify_url = f"{self.base_url}/accounts/{self.account_id}/ai/models/search?per_page=1"
+                resp = client.get(verify_url, headers=headers)
+                if resp.status_code == 200 and resp.json().get("success", False):
+                    probe_res["ok"] = True
+                else:
+                    probe_res["error"] = f"HTTP {resp.status_code}"
+
+                # Try GraphQL analytics for Neurons used today (optional permission)
+                if probe_res["ok"]:
+                    from datetime import datetime, timezone
+                    today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+                    gql_query = {
+                        "query": """
+                        query ($accountTag: string!, $dateStart: Date!) {
+                          viewer {
+                            accounts(filter: {accountTag: $accountTag}) {
+                              aiInferenceAdaptiveGroups(limit: 10, filter: {date_geq: $dateStart}) {
+                                sum { totalNeurons }
+                              }
+                            }
+                          }
+                        }""",
+                        "variables": {"accountTag": self.account_id, "dateStart": today_str},
+                    }
+                    gql_resp = client.post(f"{self.base_url}/graphql", headers=headers, json=gql_query)
+                    if gql_resp.status_code == 200:
+                        accounts = (gql_resp.json().get("data") or {}).get("viewer", {}).get("accounts", [])
+                        if accounts:
+                            groups = accounts[0].get("aiInferenceAdaptiveGroups") or []
+                            total_neurons = sum(int((g.get("sum") or {}).get("totalNeurons") or 0) for g in groups)
+                            probe_res["neurons_used_today"] = total_neurons
+        except Exception as e:
+            probe_res["error"] = self._sanitize(e)
+
+        self.last_probe = probe_res
+        return probe_res
 
     def is_configured(self) -> bool:
         if not self.account_id or not self.api_token:
@@ -210,20 +270,12 @@ class CloudflareWorkersAIProvider:
         task_type: str = "heavy",
         response_format: Optional[str] = None
     ) -> str:
-        try:
-            from app.ai.multi_provider import (
-                ProviderRecoverableError,
-                ProviderNonRecoverableError,
-                ProviderAuthError,
-                extract_and_validate_json
-            )
-        except ImportError:
-            from ai.multi_provider import (
-                ProviderRecoverableError,
-                ProviderNonRecoverableError,
-                ProviderAuthError,
-                extract_and_validate_json
-            )
+        from .multi_provider import (
+            ProviderRecoverableError,
+            ProviderNonRecoverableError,
+            ProviderAuthError,
+            extract_and_validate_json
+        )
 
         if not self.is_configured():
             raise ProviderAuthError("Cloudflare provider is not configured. Missing CLOUDFLARE_ACCOUNT_ID or CLOUDFLARE_API_TOKEN.")
@@ -307,7 +359,13 @@ class CloudflareWorkersAIProvider:
                         continue
 
                     result = data.get("result", {})
+                    self.session_usage["requests"] += 1
                     if isinstance(result, dict):
+                        usage = result.get("usage")
+                        if isinstance(usage, dict):
+                            self.session_usage["prompt_tokens"] += int(usage.get("prompt_tokens") or 0)
+                            self.session_usage["completion_tokens"] += int(usage.get("completion_tokens") or 0)
+                            self.session_usage["total_tokens"] += int(usage.get("total_tokens") or 0)
                         content = result.get("response", "")
                     else:
                         content = str(result)
@@ -424,18 +482,11 @@ class CloudflareWorkersAIProvider:
         messages: List[Dict[str, str]],
         task_type: str = "heavy"
     ):
-        try:
-            from app.ai.multi_provider import (
-                ProviderAuthError,
-                ProviderNonRecoverableError,
-                ProviderRecoverableError
-            )
-        except ImportError:
-            from ai.multi_provider import (
-                ProviderAuthError,
-                ProviderNonRecoverableError,
-                ProviderRecoverableError
-            )
+        from .multi_provider import (
+            ProviderAuthError,
+            ProviderNonRecoverableError,
+            ProviderRecoverableError
+        )
 
         if not self.is_configured():
             raise ProviderAuthError("Cloudflare provider is not configured.")

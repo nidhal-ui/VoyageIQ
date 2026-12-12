@@ -25,7 +25,7 @@ import models
 from auth import create_access_token, hash_password, verify_password
 from database import Base, engine, SessionLocal
 from deps import get_db
-from routers import clients, itineraries, places, preferences, quotes, recommendations, reviews, trips, users, ai, saved
+from routers import clients, itineraries, places, preferences, quotes, recommendations, reviews, trips, users, ai, saved, admin
 from schemas import LoginRequest, RegisterRequest
 from ai.provider import AIProviderError
 from fastapi.responses import JSONResponse
@@ -108,20 +108,65 @@ try:
         logger.info("Applying schema guard: Adding cover_image to trips table")
         with engine.begin() as conn:
             conn.execute(text("ALTER TABLE trips ADD COLUMN cover_image TEXT"))
+    if trip_cols and 'selected_stay' not in trip_cols:
+        logger.info("Applying schema guard: Adding selected_stay to trips table")
+        with engine.begin() as conn:
+            conn.execute(text("ALTER TABLE trips ADD COLUMN selected_stay TEXT"))
+    if trip_cols and 'quote_details' not in trip_cols:
+        logger.info("Applying schema guard: Adding quote_details to trips table")
+        with engine.begin() as conn:
+            conn.execute(text("ALTER TABLE trips ADD COLUMN quote_details TEXT"))
+    agent_cols = [col['name'] for col in inspector.get_columns('agents')] if inspector.has_table('agents') else []
+    if agent_cols and 'role' not in agent_cols:
+        logger.info("Applying schema guard: Adding role to agents table")
+        with engine.begin() as conn:
+            conn.execute(text("ALTER TABLE agents ADD COLUMN role VARCHAR(30) NOT NULL DEFAULT 'traveler'"))
+
+    pref_cols = [col['name'] for col in inspector.get_columns('agent_preferences')] if inspector.has_table('agent_preferences') else []
+    if pref_cols and 'home_location' not in pref_cols:
+        logger.info("Applying schema guard: Adding home_location to agent_preferences table")
+        with engine.begin() as conn:
+            conn.execute(text("ALTER TABLE agent_preferences ADD COLUMN home_location VARCHAR(255)"))
+    if pref_cols and 'home_currency' not in pref_cols:
+        logger.info("Applying schema guard: Adding home_currency to agent_preferences table")
+        with engine.begin() as conn:
+            conn.execute(text("ALTER TABLE agent_preferences ADD COLUMN home_currency VARCHAR(10)"))
 
 except Exception as e:
     logger.error(f"Error checking/applying schema migrations: {e}")
 
-# Ensure default agency exists for registrations
-try:
-    with SessionLocal() as db:
-        agency = db.query(models.Agency).first()
-        if not agency:
-            agency = models.Agency(name="VoyageIQ Agency")
-            db.add(agency)
+# Optional demo seeding for local development only (disabled in production by default)
+if os.getenv("AUTO_SEED_DEMO", "false").lower() == "true":
+    try:
+        with SessionLocal() as db:
+            agency = db.query(models.Agency).first()
+            if not agency:
+                agency = models.Agency(name="VoyageIQ Agency")
+                db.add(agency)
+                db.flush()
+
+            for name, email, pwd in [
+                ("Demo Traveler", "demo@voyageiq.com", "demo"),
+                ("Demo Organizer", "organizer@voyageiq.com", "demo"),
+            ]:
+                if not db.query(models.Agent).filter(models.Agent.email == email).first():
+                    db.add(
+                        models.Agent(
+                            agency_id=agency.id,
+                            name=name,
+                            email=email,
+                            password_hash=hash_password(pwd),
+                        )
+                    )
             db.commit()
-except Exception as e:
-    logger.warning("Could not initialize default agency: %s", e)
+
+            try:
+                from seed_demo_data import seed_rich_curator_data
+                seed_rich_curator_data()
+            except Exception as seed_err:
+                logger.warning("Could not auto-seed rich curator data: %s", seed_err)
+    except Exception as e:
+        logger.warning("Could not auto-seed demo accounts: %s", e)
 
 # ---------------------------------------------------------------------------
 # Routers
@@ -137,6 +182,7 @@ app.include_router(places.router)
 app.include_router(recommendations.router)
 app.include_router(saved.router)
 app.include_router(ai.router)
+app.include_router(admin.router)
 
 @app.exception_handler(AIProviderError)
 async def ai_provider_exception_handler(request: Request, exc: AIProviderError):
@@ -144,6 +190,15 @@ async def ai_provider_exception_handler(request: Request, exc: AIProviderError):
     return JSONResponse(
         status_code=status.HTTP_502_BAD_GATEWAY,
         content={"detail": "An external AI service error occurred. Please try again later."},
+    )
+
+
+@app.exception_handler(Exception)
+async def unhandled_exception_handler(request: Request, exc: Exception):
+    logger.exception("Unhandled server exception on %s %s", request.method, request.url.path)
+    return JSONResponse(
+        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+        content={"detail": "An unexpected server error occurred. Please try again."},
     )
 
 # ---------------------------------------------------------------------------
@@ -233,6 +288,7 @@ def register(user: RegisterRequest, db: Session = Depends(get_db)):
         name=user.name,
         email=user.email,
         password_hash=hash_password(user.password),
+        role="traveler",
     )
     db.add(new_user)
     db.commit()
@@ -240,7 +296,13 @@ def register(user: RegisterRequest, db: Session = Depends(get_db)):
 
     logger.info("New user registered: user_id=%d", new_user.id)
     token = create_access_token(new_user.id)
-    return {"access_token": token, "token_type": "bearer", "user_id": new_user.id}
+    return {
+        "access_token": token,
+        "token_type": "bearer",
+        "user_id": new_user.id,
+        "name": new_user.name,
+        "email": new_user.email,
+    }
 
 
 @app.post("/login", summary="Authenticate and obtain a JWT")
@@ -283,4 +345,10 @@ def login(user: LoginRequest, db: Session = Depends(get_db)):
 
     token = create_access_token(existing.id)
     logger.info("Login successful: user_id=%d", existing.id)
-    return {"access_token": token, "token_type": "bearer"}
+    return {
+        "access_token": token,
+        "token_type": "bearer",
+        "user_id": existing.id,
+        "name": existing.name,
+        "email": existing.email,
+    }

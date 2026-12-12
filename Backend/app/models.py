@@ -51,6 +51,7 @@ class Agent(Base):
     name = Column(String(100), nullable=False)
     email = Column(String(255), unique=True, nullable=False, index=True)
     password_hash = Column(String(255), nullable=False)
+    role = Column(String(30), nullable=False, default="traveler")
     created_at = Column(DateTime, default=datetime.utcnow)
 
     agency = relationship("Agency", back_populates="agents")
@@ -145,6 +146,8 @@ class Trip(Base):
     status = Column(String(50), default="planned")
     is_public = Column(Boolean, default=True, server_default="true", nullable=False)
     cover_image = Column(String, nullable=True)
+    selected_stay = Column(Text, nullable=True)
+    quote_details = Column(Text, nullable=True)
 
     client = relationship("Client", back_populates="trips")
     agent = relationship("Agent", back_populates="trips")
@@ -257,6 +260,8 @@ class AgentPreference(Base):
     preferred_activities = Column(String(255))
     preferred_destination_types = Column(String(255))
     travel_style = Column(String(100))
+    home_location = Column(String(255), nullable=True)
+    home_currency = Column(String(10), nullable=True)
 
     agent = relationship("Agent", back_populates="preferences")
 

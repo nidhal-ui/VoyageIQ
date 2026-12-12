@@ -32,7 +32,7 @@ def test_location_restriction_applied(places_service):
 
 @pytest.mark.asyncio
 async def test_intent_aware_extraction():
-    with patch("ai.provider.GeminiProvider.generate_json") as mock_generate:
+    with patch("ai.provider.ai_provider.generate_json") as mock_generate:
         mock_generate.return_value = json.dumps({
             "optimized_query": "budget hotels in Rome",
             "category": "hotel",
@@ -45,7 +45,7 @@ async def test_intent_aware_extraction():
 
 @pytest.mark.asyncio
 async def test_intent_fallback_on_failure():
-    with patch("ai.provider.GeminiProvider.generate_json", side_effect=Exception("API Error")):
+    with patch("ai.provider.ai_provider.generate_json", side_effect=Exception("API Error")):
         result = await extract_search_intent("food", "Rome")
         assert result["category"] == "general"
         assert result["optimized_query"] == "food in Rome"

@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { useNavigate, useLocation } from 'react-router-dom';
-import { Bookmark, Sun, Coffee, Compass, Zap, Calendar, User as UserIcon, ChevronDown, ChevronUp, Edit3, Trash2 } from 'lucide-react';
+import { Bookmark, Sun, Coffee, Compass, Zap, Calendar, User as UserIcon, ChevronDown, ChevronUp, Edit3, Trash2, MapPin } from 'lucide-react';
 import { Logo, Hamburger, BottomLeftRoutes, Spinner, BrandEmblem } from '../components/NavElements';
 import MaterialStarRating from '../components/MaterialStarRating';
 import {
@@ -15,6 +15,7 @@ import {
 } from '../services/plannerService';
 import { useAuth } from '../context/AuthContext';
 import { getSavedTours, fetchSavedTours, isTourSaved, toggleSaveTour } from '../services/savedService';
+import { formatCurrencyAmount, formatPriceFromUsd } from '../utils/locationCurrency';
 import {
   getReviewPacingOptions,
   getAtmospherePrompts,
@@ -87,10 +88,20 @@ const FEATURED_REFERENCE_TOURS = [
   },
 ];
 
-function getPlacePrice(item) {
-  if (item.price) return item.price;
+function getPlacePrice(item, targetCurrency = null) {
+  if (item.price) {
+    if (targetCurrency && targetCurrency !== 'USD') {
+      const m = String(item.price).match(/\$\s*(\d[\d,]*)/);
+      if (m) {
+        const usdAmt = Number(m[1].replace(/,/g, ''));
+        if (usdAmt > 0) return formatPriceFromUsd(usdAmt, targetCurrency);
+      }
+    }
+    return item.price;
+  }
   if (item.price_level && !isNaN(Number(item.price_level))) {
-    return `$${Math.max(1, Number(item.price_level)) * 650} / person`;
+    const usdAmt = Math.max(1, Number(item.price_level)) * 650;
+    return targetCurrency ? formatPriceFromUsd(usdAmt, targetCurrency) : `$${usdAmt} / person`;
   }
   let hash = 0;
   const str = item.name || 'voyageiq';
@@ -99,7 +110,7 @@ function getPlacePrice(item) {
     hash |= 0;
   }
   const base = 1400 + (Math.abs(hash) % 12) * 100;
-  return `$${base} / person`;
+  return targetCurrency ? formatPriceFromUsd(base, targetCurrency) : `$${base} / person`;
 }
 
 function PacingIcon({ name, size = 18, color = '#0D141B' }) {
@@ -128,6 +139,10 @@ export default function DestinationsPage({ onMenuOpen }) {
   });
   const [savedTours, setSavedTours] = useState(() => getSavedTours());
   const [recommendations, setRecommendations] = useState([]);
+  const [userHomeLocation, setUserHomeLocation] = useState(null);
+  const [userHomeCurrency, setUserHomeCurrency] = useState(null);
+  const [travelMonth, setTravelMonth] = useState('');
+  const [targetMonthLabel, setTargetMonthLabel] = useState('');
   const [loading, setLoading] = useState(true);
   const [searchQuery, setSearchQuery] = useState('');
 
@@ -253,15 +268,20 @@ export default function DestinationsPage({ onMenuOpen }) {
     loadMultiSourceRecommendations();
   }, [location.search]);
 
-  async function loadMultiSourceRecommendations(query = '') {
+  async function loadMultiSourceRecommendations(query = '', monthOverride = travelMonth) {
     setLoading(true);
     try {
+      const mVal = monthOverride ? Number(monthOverride) : null;
       if (query.trim()) {
-        const res = await searchPlaces(query.trim());
+        const res = await getRecommendations(query.trim(), null, mVal);
         setRecommendations(res.places || []);
+        if (res?.target_month_label) setTargetMonthLabel(res.target_month_label);
       } else {
-        const res = await getRecommendations('');
+        const res = await getRecommendations('', null, mVal);
         setRecommendations(res.places || []);
+        setUserHomeLocation(res?.user_home_location || null);
+        setUserHomeCurrency(res?.user_home_currency || null);
+        if (res?.target_month_label) setTargetMonthLabel(res.target_month_label);
       }
     } catch (err) {
       console.warn('Fallback to signature collection:', err);
@@ -273,7 +293,12 @@ export default function DestinationsPage({ onMenuOpen }) {
 
   function handleSearch(e) {
     e.preventDefault();
-    loadMultiSourceRecommendations(searchQuery);
+    loadMultiSourceRecommendations(searchQuery, travelMonth);
+  }
+
+  function handleTravelMonthChange(nextMonth) {
+    setTravelMonth(nextMonth);
+    loadMultiSourceRecommendations(searchQuery, nextMonth);
   }
 
   // Filter items based on activeTab
@@ -584,15 +609,38 @@ export default function DestinationsPage({ onMenuOpen }) {
               | Find your tour
             </h1>
 
-            {/* Quick Search Bar */}
-            <form onSubmit={handleSearch} style={{ display: 'flex', gap: 10, width: '100%', maxWidth: 360 }}>
+            {/* Quick Search Bar & Travel Month Seasonal Filter */}
+            <form onSubmit={handleSearch} style={{ display: 'flex', gap: 10, width: '100%', maxWidth: 540, flexWrap: 'wrap' }}>
+              <select
+                aria-label="Travel month for seasonal recommendations"
+                value={travelMonth}
+                onChange={(e) => handleTravelMonthChange(e.target.value)}
+                style={{
+                  padding: '9px 14px',
+                  borderRadius: 9999,
+                  border: '1px solid rgba(13,20,27,0.14)',
+                  backgroundColor: 'rgba(255,255,255,0.82)',
+                  fontSize: '0.8rem',
+                  fontWeight: 600,
+                  color: '#0D141B',
+                  outline: 'none',
+                  cursor: 'pointer',
+                }}
+              >
+                <option value="">{targetMonthLabel ? `Season: ${targetMonthLabel} (Now)` : 'Season: This Month'}</option>
+                {['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'].map((mName, idx) => (
+                  <option key={mName} value={String(idx + 1)}>
+                    Travel in {mName}
+                  </option>
+                ))}
+              </select>
               <input
                 type="text"
                 placeholder="Filter by country, vibe, or city..."
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
                 style={{
-                  flex: 1,
+                  flex: '1 1 200px',
                   padding: '9px 18px',
                   borderRadius: 9999,
                   border: '1px solid rgba(13,20,27,0.14)',
@@ -608,7 +656,7 @@ export default function DestinationsPage({ onMenuOpen }) {
                   backgroundColor: '#0D141B',
                   color: '#FFFFFF',
                   borderRadius: 9999,
-                  padding: '0 18px',
+                  padding: '9px 18px',
                   border: 'none',
                   fontSize: '0.78rem',
                   fontWeight: 600,
@@ -740,6 +788,44 @@ export default function DestinationsPage({ onMenuOpen }) {
               </button>
             </div>
           </div>
+
+          {userHomeLocation && activeTab === 'for_you' && !searchQuery.trim() && (
+            <div style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: 8,
+              marginTop: 6,
+              padding: '4px 12px',
+              borderRadius: 9999,
+              backgroundColor: 'rgba(255,255,255,0.72)',
+              border: '1px solid rgba(13,20,27,0.08)',
+              fontSize: '0.73rem',
+              color: '#374151',
+            }}>
+              <MapPin size={12} color="#9A7835" />
+              <span>
+                Using your home in <strong style={{ color: '#0D141B' }}>{userHomeLocation}</strong>
+                {userHomeCurrency ? ` · Local currency: ${userHomeCurrency}` : ''}
+              </span>
+              <button
+                type="button"
+                onClick={() => navigate('/profile')}
+                style={{
+                  background: 'none',
+                  border: 'none',
+                  padding: 0,
+                  marginLeft: 4,
+                  fontSize: '0.72rem',
+                  fontWeight: 600,
+                  color: '#0D141B',
+                  textDecoration: 'underline',
+                  cursor: 'pointer',
+                }}
+              >
+                Edit
+              </button>
+            </div>
+          )}
         </div>
 
         {/* ── MAIN CONTENT: FULL-WIDTH CAROUSEL WITH SMOOTH EDGE VIGNETTES ── */}
@@ -829,7 +915,7 @@ export default function DestinationsPage({ onMenuOpen }) {
                   const cover = item.cover_image || item.image || 'https://images.unsplash.com/photo-1530122037265-a5f1f91d3b99?q=80&w=800&auto=format&fit=crop';
                   const rating = item.google_places_rating || item.rating || 4.8;
                   const reviewsCount = item.google_reviews_count || item.reviews_count || item.user_rating_count || 1400;
-                  const priceLabel = getPlacePrice(item);
+                  const priceLabel = getPlacePrice(item, userHomeCurrency);
                   const collabSignal = item.collaborative_signal || 'Trending journey planned by similar travelers';
                   const quote = item.voyageiq_sample_review || item.voyageiq_review || (item.reviews_sample?.[0]?.text);
 
@@ -989,7 +1075,7 @@ export default function DestinationsPage({ onMenuOpen }) {
                         >
                           {item.name}
                         </h3>
-                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6 }}>
                           <p style={{ fontSize: '0.75rem', color: '#6B7280', margin: 0, fontWeight: 500 }}>
                             {priceLabel}
                           </p>
@@ -1004,6 +1090,30 @@ export default function DestinationsPage({ onMenuOpen }) {
                             Explore →
                           </span>
                         </div>
+
+                        {item.seasonal_badge && (
+                          <div style={{ marginTop: 5 }}>
+                            <span style={{
+                              display: 'inline-block',
+                              fontSize: '0.64rem',
+                              fontWeight: 700,
+                              padding: '2px 8px',
+                              borderRadius: 9999,
+                              backgroundColor: item.seasonal_suitability === 'peak'
+                                ? 'rgba(16,185,129,0.12)'
+                                : (item.seasonal_suitability === 'caution' || item.seasonal_suitability === 'off_season')
+                                  ? 'rgba(217,119,6,0.14)'
+                                  : 'rgba(13,20,27,0.06)',
+                              color: item.seasonal_suitability === 'peak'
+                                ? '#065F46'
+                                : (item.seasonal_suitability === 'caution' || item.seasonal_suitability === 'off_season')
+                                  ? '#92400E'
+                                  : '#374151',
+                            }}>
+                              {item.seasonal_badge}
+                            </span>
+                          </div>
+                        )}
 
                         {/* Authentic Traveler Quote */}
                         {quote && (
@@ -1202,6 +1312,32 @@ export default function DestinationsPage({ onMenuOpen }) {
                 </div>
               </div>
 
+              {/* Seasonal Fit Banner */}
+              {selectedPlace.seasonal_advisory && (
+                <div style={{
+                  marginBottom: 18,
+                  padding: '12px 16px',
+                  borderRadius: 14,
+                  backgroundColor: selectedPlace.seasonal_suitability === 'peak'
+                    ? 'rgba(16,185,129,0.09)'
+                    : (selectedPlace.seasonal_suitability === 'caution' || selectedPlace.seasonal_suitability === 'off_season')
+                      ? 'rgba(217,119,6,0.1)'
+                      : 'rgba(13,20,27,0.04)',
+                  border: selectedPlace.seasonal_suitability === 'peak'
+                    ? '1px solid rgba(16,185,129,0.22)'
+                    : (selectedPlace.seasonal_suitability === 'caution' || selectedPlace.seasonal_suitability === 'off_season')
+                      ? '1px solid rgba(217,119,6,0.25)'
+                      : '1px solid rgba(13,20,27,0.08)',
+                }}>
+                  <div style={{ fontSize: '0.72rem', fontWeight: 700, color: '#0D141B', marginBottom: 4 }}>
+                    Seasonal Outlook · {selectedPlace.seasonal_badge || 'Current Month'}
+                  </div>
+                  <p style={{ margin: 0, fontSize: '0.78rem', color: '#374151', lineHeight: 1.5 }}>
+                    {selectedPlace.seasonal_advisory}
+                  </p>
+                </div>
+              )}
+
               {/* Match Reasons List */}
               {selectedPlace.match_reasons && selectedPlace.match_reasons.length > 0 && (
                 <div style={{ marginBottom: 20 }}>
@@ -1381,7 +1517,7 @@ export default function DestinationsPage({ onMenuOpen }) {
                               </span>
                               {cPlan.budget ? (
                                 <span style={{ fontSize: '0.7rem', color: '#6B7280' }}>
-                                  · ~${cPlan.budget.toLocaleString()}
+                                  · ~{formatCurrencyAmount(cPlan.budget, cPlan.currency || 'USD')}
                                 </span>
                               ) : null}
                             </div>

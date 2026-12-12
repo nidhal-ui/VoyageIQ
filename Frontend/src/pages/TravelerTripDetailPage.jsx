@@ -5,6 +5,7 @@ import { tripsApi, itinerariesApi, reviewsApi, quotesApi } from '../services/org
 import { getDestinationDocument, resolveAestheticLocationImage, fetchPlacePhoto } from '../services/plannerService';
 import TripMapView from '../components/TripMapView';
 import TripBudgetBreakdown from '../components/TripBudgetBreakdown';
+import { formatCurrencyAmount } from '../utils/locationCurrency';
 import { Sparkles, CheckCircle2, Clock, ShieldCheck, Star, ChevronRight, Award, Trash2, Edit3, Plus, Map as MapIcon } from 'lucide-react';
 
 function EditableDayCard({ day, onSaveDay }) {
@@ -417,6 +418,7 @@ export default function TravelerTripDetailPage({ onMenuOpen }) {
   const imageUrl = (trip.cover_image && !trip.cover_image.includes('unsplash.com') ? trip.cover_image : null) || liveCoverPhoto || resolveAestheticLocationImage(trip.destination);
 
   const basePrice = trip.budget || 2400;
+  const tripCurrency = trip?.quote_details?.currency || 'USD';
   const classicPrice = Math.round(basePrice * 0.95);
   const vipPrice = Math.round(basePrice * 1.35);
 
@@ -560,7 +562,7 @@ export default function TravelerTripDetailPage({ onMenuOpen }) {
               {trip.destination}
             </h1>
             <p style={{ fontSize: '0.95rem', color: '#6b7280', margin: 0 }}>
-              {trip.start_date || 'TBD'} to {trip.end_date || 'TBD'} · Target Budget: ${(trip.budget || 0).toLocaleString()}
+              {trip.start_date || 'TBD'} to {trip.end_date || 'TBD'} · Target Budget: {formatCurrencyAmount(trip.budget || 0, tripCurrency)} {tripCurrency}
             </p>
           </div>
 
@@ -613,7 +615,7 @@ export default function TravelerTripDetailPage({ onMenuOpen }) {
                     Curated Classic
                   </p>
                   <p style={{ fontSize: '1.25rem', fontWeight: 700, color: '#F2EBE4', margin: 0 }}>
-                    ${classicPrice.toLocaleString()}
+                    {formatCurrencyAmount(classicPrice, tripCurrency)}
                   </p>
                   <p style={{ fontSize: '0.68rem', color: 'rgba(242, 235, 228, 0.5)', margin: '4px 0 0' }}>
                     4-star boutique + verified tours
@@ -635,7 +637,7 @@ export default function TravelerTripDetailPage({ onMenuOpen }) {
                     </p>
                   </div>
                   <p style={{ fontSize: '1.25rem', fontWeight: 700, color: '#F2EBE4', margin: 0 }}>
-                    ${vipPrice.toLocaleString()}
+                    {formatCurrencyAmount(vipPrice, tripCurrency)}
                   </p>
                   <p style={{ fontSize: '0.68rem', color: 'rgba(242, 235, 228, 0.5)', margin: '4px 0 0' }}>
                     5-star suites + private chauffeur
@@ -850,75 +852,138 @@ export default function TravelerTripDetailPage({ onMenuOpen }) {
             </div>
           )}
 
-          {rightTab === 'stays' && (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
-              <div>
-                <h3 style={{ fontSize: '1.05rem', fontWeight: 700, color: '#0D141B', margin: '0 0 4px' }}>
-                  Available Stays in {trip.destination}
-                </h3>
-                <p style={{ fontSize: '0.78rem', color: '#6B7280', margin: 0 }}>
-                  Optional places to stay near your route — click &ldquo;Edit in Planner&rdquo; anytime to add one to your budget.
-                </p>
-              </div>
-              {(destDoc?.hotels || []).length > 0 ? (
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-                  {(destDoc.hotels || []).slice(0, 6).map((h, idx) => {
-                    const fallbackPhotos = [
-                      'https://images.unsplash.com/photo-1566073771259-6a8506099945?q=80&w=600&auto=format&fit=crop',
-                      'https://images.unsplash.com/photo-1582719508461-905c673771fd?q=80&w=600&auto=format&fit=crop',
-                      'https://images.unsplash.com/photo-1571896349842-33c89424de2d?q=80&w=600&auto=format&fit=crop',
-                    ];
-                    return (
-                      <div key={idx} style={{
-                        backgroundColor: '#FFFFFF', borderRadius: 18, padding: 16,
-                        border: '1px solid rgba(13,20,27,0.08)', boxShadow: '0 4px 14px rgba(13,20,27,0.04)',
-                        display: 'flex', gap: 16, alignItems: 'center',
-                      }}>
-                        <img
-                          src={h.image || fallbackPhotos[idx % fallbackPhotos.length]}
-                          alt={h.name}
-                          style={{ width: 120, height: 90, borderRadius: 12, objectFit: 'cover', flexShrink: 0 }}
-                        />
-                        <div style={{ flex: 1 }}>
-                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}>
-                            <span style={{ fontSize: '0.64rem', fontWeight: 700, color: '#854D0E', backgroundColor: 'rgba(196,161,91,0.16)', padding: '2px 8px', borderRadius: 6, textTransform: 'uppercase' }}>
-                              {h.distance_km != null ? `~${h.distance_km} km away` : 'Nearby Stay'}
-                            </span>
-                            {h.rating && (
-                              <span style={{ fontSize: '0.76rem', fontWeight: 700, color: '#D97706' }}>★ {h.rating} ({h.user_rating_count || 0})</span>
-                            )}
-                          </div>
-                          <h4 style={{ margin: '2px 0 4px', fontSize: '0.96rem', fontWeight: 700, color: '#0D141B' }}>{h.name}</h4>
-                          <p style={{ margin: 0, fontSize: '0.76rem', color: '#6B7280', lineHeight: 1.45 }}>{h.address || h.description}</p>
-                        </div>
+          {rightTab === 'stays' && (() => {
+            const savedStay = trip?.selected_stay || null;
+            const nights = Math.max(1, itinerary.length || 1);
+            const fallbackPhotos = [
+              'https://images.unsplash.com/photo-1566073771259-6a8506099945?q=80&w=600&auto=format&fit=crop',
+              'https://images.unsplash.com/photo-1582719508461-905c673771fd?q=80&w=600&auto=format&fit=crop',
+              'https://images.unsplash.com/photo-1571896349842-33c89424de2d?q=80&w=600&auto=format&fit=crop',
+            ];
+            return (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+                {savedStay ? (
+                  <div style={{
+                    backgroundColor: '#FFFFFF', borderRadius: 18, padding: 18,
+                    border: '2px solid #0D141B', boxShadow: '0 6px 20px rgba(13,20,27,0.08)',
+                    display: 'flex', gap: 16, alignItems: 'center', flexWrap: 'wrap',
+                  }}>
+                    <img
+                      src={savedStay.image || fallbackPhotos[0]}
+                      alt={savedStay.name}
+                      style={{ width: 140, height: 105, borderRadius: 12, objectFit: 'cover', flexShrink: 0 }}
+                    />
+                    <div style={{ flex: 1, minWidth: 220 }}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6, gap: 8, flexWrap: 'wrap' }}>
+                        <span style={{
+                          fontSize: '0.68rem', fontWeight: 700, color: '#F2EBE4',
+                          backgroundColor: '#0D141B', padding: '3px 10px', borderRadius: 9999,
+                        }}>
+                          Selected Stay ✓
+                        </span>
+                        {savedStay.rating && (
+                          <span style={{ fontSize: '0.78rem', fontWeight: 700, color: '#D97706' }}>
+                            ★ {savedStay.rating} {savedStay.reviews_count ? `(${savedStay.reviews_count})` : ''}
+                          </span>
+                        )}
                       </div>
-                    );
-                  })}
+                      <h3 style={{ margin: '2px 0 4px', fontSize: '1.08rem', fontWeight: 700, color: '#0D141B' }}>{savedStay.name}</h3>
+                      <p style={{ margin: '0 0 8px', fontSize: '0.78rem', color: '#6B7280', lineHeight: 1.45 }}>
+                        {savedStay.address || savedStay.description || trip.destination}
+                      </p>
+                      {savedStay.price_per_night != null && (
+                        <div style={{ fontSize: '0.84rem', fontWeight: 700, color: '#0D141B' }}>
+                          {formatCurrencyAmount(savedStay.price_per_night, tripCurrency)} / night · {nights} nights ({formatCurrencyAmount(Number(savedStay.price_per_night) * nights, tripCurrency)} est.)
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                ) : (
+                  <div style={{
+                    backgroundColor: '#FFFFFF', borderRadius: 14, padding: '14px 16px',
+                    border: '1px solid rgba(13,20,27,0.08)', fontSize: '0.8rem', color: '#6B7280',
+                  }}>
+                    No overnight stay is currently selected for this trip. Browse nearby options below or click <strong>Edit in Planner</strong> to add one.
+                  </div>
+                )}
+
+                <div>
+                  <h3 style={{ fontSize: '1rem', fontWeight: 700, color: '#0D141B', margin: '4px 0 4px' }}>
+                    {savedStay ? `Other Nearby Stays in ${trip.destination}` : `Available Stays in ${trip.destination}`}
+                  </h3>
+                  <p style={{ fontSize: '0.76rem', color: '#6B7280', margin: 0 }}>
+                    Click &ldquo;Edit in Planner&rdquo; anytime to switch stays or ask the AI planner to adjust your accommodation.
+                  </p>
                 </div>
-              ) : (
-                <p style={{ color: '#6b7280', fontSize: '0.86rem' }}>Loading stays for {trip.destination}...</p>
-              )}
-            </div>
-          )}
+
+                {(destDoc?.hotels || []).length > 0 ? (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+                    {(destDoc.hotels || []).slice(0, 6).map((h, idx) => {
+                      const isThisSelected = Boolean(savedStay && savedStay.name && h.name && savedStay.name.toLowerCase() === h.name.toLowerCase());
+                      return (
+                        <div key={idx} style={{
+                          backgroundColor: '#FFFFFF', borderRadius: 18, padding: 16,
+                          border: isThisSelected ? '2px solid #0D141B' : '1px solid rgba(13,20,27,0.08)',
+                          boxShadow: '0 4px 14px rgba(13,20,27,0.04)',
+                          display: 'flex', gap: 16, alignItems: 'center',
+                        }}>
+                          <img
+                            src={h.image || fallbackPhotos[idx % fallbackPhotos.length]}
+                            alt={h.name}
+                            style={{ width: 120, height: 90, borderRadius: 12, objectFit: 'cover', flexShrink: 0 }}
+                          />
+                          <div style={{ flex: 1 }}>
+                            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}>
+                              <span style={{
+                                fontSize: '0.64rem', fontWeight: 700,
+                                color: isThisSelected ? '#F2EBE4' : '#854D0E',
+                                backgroundColor: isThisSelected ? '#0D141B' : 'rgba(196,161,91,0.16)',
+                                padding: '2px 8px', borderRadius: 6, textTransform: 'uppercase',
+                              }}>
+                                {isThisSelected ? 'Selected Stay ✓' : (h.distance_km != null ? `~${h.distance_km} km away` : 'Nearby Stay')}
+                              </span>
+                              {h.rating && (
+                                <span style={{ fontSize: '0.76rem', fontWeight: 700, color: '#D97706' }}>★ {h.rating} ({h.user_rating_count || 0})</span>
+                              )}
+                            </div>
+                            <h4 style={{ margin: '2px 0 4px', fontSize: '0.96rem', fontWeight: 700, color: '#0D141B' }}>{h.name}</h4>
+                            <p style={{ margin: 0, fontSize: '0.76rem', color: '#6B7280', lineHeight: 1.45 }}>{h.address || h.description}</p>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                ) : (
+                  !savedStay && <p style={{ color: '#6b7280', fontSize: '0.86rem' }}>Loading stays for {trip.destination}...</p>
+                )}
+              </div>
+            );
+          })()}
 
           {rightTab === 'map' && (
-            <TripMapView mapData={mapData} destination={trip.destination} selectedHotel={null} />
+            <TripMapView mapData={mapData} destination={trip.destination} selectedHotel={trip?.selected_stay || null} />
           )}
 
-          {rightTab === 'quote' && (
-            <TripBudgetBreakdown
-              totalBudget={trip.budget || 0}
-              currency="USD"
-              duration={Math.max(itinerary.length, 1)}
-              groupSize={1}
-              selectedHotel={null}
-              accomCost={0}
-              diningCost={Math.round((trip.budget || 0) * 0.35)}
-              transitCost={Math.round((trip.budget || 0) * 0.35)}
-              actsCost={Math.round((trip.budget || 0) * 0.30)}
-              onBrowseStays={() => setRightTab('stays')}
-            />
-          )}
+          {rightTab === 'quote' && (() => {
+            const qd = trip?.quote_details || null;
+            const bc = qd?.base_costs || {};
+            const savedStay = trip?.selected_stay || null;
+            const totalB = qd?.total_client_price || qd?.total_price || trip.budget || 0;
+            return (
+              <TripBudgetBreakdown
+                totalBudget={totalB}
+                currency={qd?.currency || 'USD'}
+                duration={Math.max(itinerary.length, 1)}
+                groupSize={1}
+                selectedHotel={savedStay}
+                accomCost={bc.accommodation || 0}
+                diningCost={bc.dining != null ? bc.dining : Math.round((trip.budget || 0) * 0.35)}
+                transitCost={bc.transport != null ? bc.transport : Math.round((trip.budget || 0) * 0.35)}
+                actsCost={bc.activities != null ? bc.activities : Math.round((trip.budget || 0) * 0.30)}
+                onBrowseStays={() => setRightTab('stays')}
+              />
+            );
+          })()}
 
           {rightTab === 'info' && (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
@@ -1001,7 +1066,7 @@ export default function TravelerTripDetailPage({ onMenuOpen }) {
                     { label: 'Destination', val: trip.destination },
                     { label: 'Duration', val: `${Math.max(itinerary.length, 1)} ${itinerary.length === 1 ? 'day' : 'days'} (${Math.max(itinerary.length - 1, 0)} nights)` },
                     { label: 'Dates', val: `${trip.start_date || 'TBD'} to ${trip.end_date || 'TBD'}` },
-                    { label: 'Target Budget', val: `$${(trip.budget || 0).toLocaleString()}` },
+                    { label: 'Target Budget', val: `${formatCurrencyAmount(trip.budget || 0, tripCurrency)} ${tripCurrency}` },
                     { label: 'Status', val: trip.status ? trip.status.replace('_', ' ') : 'Planned' },
                     { label: 'Visibility', val: trip.is_public !== false ? 'Shared with travelers' : 'Private trip' },
                   ].map((row, idx, arr) => (

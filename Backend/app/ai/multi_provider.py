@@ -102,48 +102,51 @@ def repair_truncated_json(s: str) -> Optional[str]:
     repaired = re.sub(r',\s*([\]}])', r'\1', repaired)
 
     try:
-        json.loads(repaired)
-        return repaired
+        parsed_repaired = json.loads(repaired)
+        if not (isinstance(parsed_repaired, (dict, list)) and len(parsed_repaired) == 0):
+            return repaired
     except Exception:
-        # Fallback: strip back to last complete element
-        for _ in range(5):
-            last_comma = repaired.rfind(',')
-            if last_comma != -1:
-                temp = repaired[:last_comma]
-                stk = []
-                in_s = False
-                esc = False
-                for c in temp:
-                    if esc:
-                        esc = False
-                        continue
-                    if c == '\\':
-                        esc = True
-                        continue
-                    if c == '"':
-                        in_s = not in_s
-                        continue
-                    if in_s:
-                        continue
-                    if c == '{':
-                        stk.append('}')
-                    elif c == '[':
-                        stk.append(']')
-                    elif c in ('}', ']'):
-                        if stk and stk[-1] == c:
-                            stk.pop()
+        pass
+    # Fallback: strip back to last complete element
+    for _ in range(5):
+        last_comma = repaired.rfind(',')
+        if last_comma != -1:
+            temp = repaired[:last_comma]
+            stk = []
+            in_s = False
+            esc = False
+            for c in temp:
+                if esc:
+                    esc = False
+                    continue
+                if c == '\\':
+                    esc = True
+                    continue
+                if c == '"':
+                    in_s = not in_s
+                    continue
                 if in_s:
-                    temp += '"'
-                while stk:
-                    temp = re.sub(r',\s*$', '', temp.strip())
-                    temp += stk.pop()
-                temp = re.sub(r',\s*([\]}])', r'\1', temp)
-                try:
-                    json.loads(temp)
+                    continue
+                if c == '{':
+                    stk.append('}')
+                elif c == '[':
+                    stk.append(']')
+                elif c in ('}', ']'):
+                    if stk and stk[-1] == c:
+                        stk.pop()
+            if in_s:
+                temp += '"'
+            while stk:
+                temp = re.sub(r',\s*$', '', temp.strip())
+                temp += stk.pop()
+            temp = re.sub(r',\s*([\]}])', r'\1', temp)
+            try:
+                parsed_temp = json.loads(temp)
+                if not (isinstance(parsed_temp, (dict, list)) and len(parsed_temp) == 0):
                     return temp
-                except Exception:
-                    pass
-        return None
+            except Exception:
+                pass
+    return None
 
 
 def extract_and_validate_json(text: Any) -> str:
@@ -218,21 +221,13 @@ def extract_and_validate_json(text: Any) -> str:
     return cleaned
 
 
-# Base error imported from provider.py
-try:
-    from app.ai.provider import (
-        AIProviderError,
-        HealthStatus,
-        FailureCategory,
-        ValidationError
-    )
-except ImportError:
-    from ai.provider import (
-        AIProviderError,
-        HealthStatus,
-        FailureCategory,
-        ValidationError
-    )
+# Base error imported from sibling provider module
+from .provider import (
+    AIProviderError,
+    HealthStatus,
+    FailureCategory,
+    ValidationError
+)
 
 class ProviderRecoverableError(AIProviderError):
     """
@@ -273,15 +268,10 @@ class MultiProviderAI:
         from dotenv import load_dotenv
         load_dotenv()
 
-        # Import providers
-        try:
-            from app.ai.provider import GeminiProvider
-            from app.ai.groq_provider import GroqProvider
-            from app.ai.cloudflare_provider import CloudflareWorkersAIProvider
-        except ImportError:
-            from ai.provider import GeminiProvider
-            from ai.groq_provider import GroqProvider
-            from ai.cloudflare_provider import CloudflareWorkersAIProvider
+        # Import sibling providers cleanly inside the same package namespace
+        from .provider import GeminiProvider
+        from .groq_provider import GroqProvider
+        from .cloudflare_provider import CloudflareWorkersAIProvider
 
         self.gemini_provider = gemini_provider or GeminiProvider()
         self.groq_provider = groq_provider or GroqProvider()
@@ -519,10 +509,7 @@ class MultiProviderAI:
         """Deterministic, zero-dependency hashed word + bigram embedding fallback."""
         import hashlib
         import math
-        try:
-            from app.ai.nlp_utils import tokenize_words
-        except ImportError:
-            from ai.nlp_utils import tokenize_words
+        from .nlp_utils import tokenize_words
 
         vectors: List[List[float]] = []
         for text in contents:
@@ -720,3 +707,124 @@ class MultiProviderAI:
                 continue
 
         raise AIProviderError("Streaming failed across all configured AI providers.")
+
+    def get_status(self, probe: bool = False) -> Dict[str, Any]:
+        """Return provider configuration, health, cooldowns, session usage, and live rate limits."""
+        order = self.get_fallback_order()
+        now = time.time()
+        providers_out: List[Dict[str, Any]] = []
+
+        for name in order:
+            prov = self.providers.get(name)
+            if not prov:
+                continue
+            configured = bool(hasattr(prov, "is_configured") and prov.is_configured())
+            cooling = self.is_provider_cooling_down(name) if configured else False
+            cooldown_rem = 0
+            if cooling:
+                cd_until = max(
+                    float(self.provider_cooldown.get(name, 0.0) or 0.0),
+                    float(getattr(prov, "cooldown_until", 0.0) or 0.0),
+                )
+                cooldown_rem = max(0, int(cd_until - now))
+
+            health_enum = self.provider_health.get(name, HealthStatus.HEALTHY)
+            if not configured:
+                status_label = "Unconfigured"
+                healthy = False
+            elif cooling:
+                status_label = f"Cooldown ({cooldown_rem}s)"
+                healthy = False
+            elif health_enum == HealthStatus.QUOTA_EXHAUSTED:
+                status_label = "Quota Exhausted"
+                healthy = False
+            elif health_enum == HealthStatus.AUTH_ERROR:
+                status_label = "Auth Error"
+                healthy = False
+            else:
+                status_label = "Operational"
+                healthy = True
+
+            if probe and configured:
+                if name == "groq" and hasattr(prov, "probe_rate_limits"):
+                    prov.probe_rate_limits()
+                elif hasattr(prov, "probe_status"):
+                    prov.probe_status()
+
+            entry: Dict[str, Any] = {
+                "provider": name,
+                "name": {
+                    "gemini": "Google Gemini",
+                    "groq": "Groq",
+                    "cloudflare": "Cloudflare Workers AI",
+                }.get(name, name.title()),
+                "configured": configured,
+                "healthy": healthy,
+                "status": status_label,
+                "cooldown_seconds": cooldown_rem,
+                "session_usage": dict(getattr(prov, "session_usage", {}) or {}),
+                "rate_limits": None,
+                "models": [],
+                "quota_note": "",
+            }
+
+            if name == "gemini":
+                reg = getattr(prov, "registry", None)
+                if reg and hasattr(reg, "pools"):
+                    seen_g = []
+                    for mlist in reg.pools.values():
+                        for m in mlist:
+                            if m not in seen_g:
+                                seen_g.append(m)
+                    entry["models"] = seen_g[:4]
+                probe_data = getattr(prov, "last_probe", None)
+                if probe_data:
+                    entry["probe"] = probe_data
+                    if not probe_data.get("ok"):
+                        entry["healthy"] = False
+                        entry["status"] = f"Key Error ({probe_data.get('error', 'Failed')})"
+                entry["quota_note"] = (
+                    "Google AI API keys do not expose remaining RPM/TPM quota via REST; "
+                    "live key status and session tokens are tracked here."
+                )
+            elif name == "groq":
+                pools = getattr(prov, "pools", {}) or {}
+                seen_m = []
+                for mlist in pools.values():
+                    for m in mlist:
+                        if m not in seen_m:
+                            seen_m.append(m)
+                entry["models"] = seen_m[:4]
+                entry["rate_limits"] = getattr(prov, "last_rate_limits", None)
+                entry["quota_note"] = (
+                    "Live remaining requests & tokens read directly from Groq HTTP x-ratelimit headers."
+                )
+            elif name == "cloudflare":
+                pools = getattr(prov, "pools", {}) or {}
+                seen_m = []
+                for mlist in pools.values():
+                    for m in mlist:
+                        if m not in seen_m:
+                            seen_m.append(m)
+                entry["models"] = seen_m[:4]
+                probe_data = getattr(prov, "last_probe", None)
+                if probe_data:
+                    entry["probe"] = probe_data
+                    if not probe_data.get("ok"):
+                        entry["healthy"] = False
+                        entry["status"] = f"Auth/API Error ({probe_data.get('error', 'Failed')})"
+                    elif probe_data.get("neurons_used_today") is not None:
+                        used = probe_data["neurons_used_today"]
+                        limit = probe_data.get("daily_neuron_limit", 10000)
+                        entry["rate_limits"] = {
+                            "limit_neurons": limit,
+                            "used_neurons": used,
+                            "remaining_neurons": max(0, limit - used),
+                        }
+                entry["quota_note"] = (
+                    "Free tier gives 10,000 Neurons/day. Exact remaining Neurons requires Analytics Read token permission."
+                )
+
+            providers_out.append(entry)
+
+        return {"fallback_order": order, "providers": providers_out}

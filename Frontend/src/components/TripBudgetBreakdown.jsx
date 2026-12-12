@@ -1,10 +1,8 @@
 import React from 'react';
+import { formatCurrencyAmount } from '../utils/locationCurrency';
 
 function fmtCurrency(amount, currency = 'USD') {
-  const num = Number(amount) || 0;
-  const symbols = { USD: '$', EUR: '€', GBP: '£', INR: '₹', JPY: '¥', AUD: 'A$', CAD: 'C$' };
-  const sym = symbols[(currency || 'USD').toUpperCase()] || '$';
-  return `${sym}${Math.round(num).toLocaleString()}`;
+  return formatCurrencyAmount(amount, currency || 'USD');
 }
 
 export default function TripBudgetBreakdown({

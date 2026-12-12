@@ -39,7 +39,7 @@ def test_chunker_with_weather():
     weather_chunk = next((c for c in chunks if c.section == "weather_2026-10-01"), None)
     assert weather_chunk is not None
     assert "Precipitation: 10%" in weather_chunk.content
-    assert "Wind: 5km/h" in weather_chunk.content
+    assert "Wind Speed: 5 km/h" in weather_chunk.content
     assert weather_chunk.fetched_at > 0
     assert weather_chunk.expires_at == 0.0
 
