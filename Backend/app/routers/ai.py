@@ -1,3 +1,4 @@
+import asyncio
 from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.orm import Session
@@ -104,7 +105,11 @@ async def build_rag_document(request: schemas.RAGDocumentRequest):
     response_model=schemas.ChatbotResponse,
     summary="Travel Chatbot RAG Pipeline",
 )
-async def travel_chatbot(request: schemas.ChatbotRequest):
+async def travel_chatbot(
+    request: schemas.ChatbotRequest,
+    current_user: Optional[models.Agent] = Depends(get_optional_current_user),
+    db: Session = Depends(get_db),
+):
     """
     Complete the RAG pipeline to answer user questions about a destination.
     """
@@ -115,7 +120,7 @@ async def travel_chatbot(request: schemas.ChatbotRequest):
     chunks = chunk_destination_document(document)
 
     # 4. Generate embeddings
-    embedded_chunks = embed_document_chunks(chunks)
+    embedded_chunks = await asyncio.to_thread(embed_document_chunks, chunks)
 
     # 5. Store embeddings temporarily in the Vector Store
     vector_store = VectorStore()
@@ -270,6 +275,17 @@ async def travel_chatbot(request: schemas.ChatbotRequest):
                 for d in request.current_itinerary
             ]
             extra_lines.append("[CURRENT USER ITINERARY]\n" + "\n".join(itin_summary))
+        pref = crud.get_preference(db, current_user.id) if (current_user and getattr(current_user, "id", None) and hasattr(db, "query")) else None
+        home_loc = request.home_location or (getattr(pref, "home_location", None) if pref else None)
+        if home_loc:
+            from services.origin_travel import compute_origin_travel
+            doc_coords = (getattr(document, "metadata", None) or {}).get("coordinates")
+            orig = await asyncio.to_thread(compute_origin_travel, home_loc, request.destination, dest_coords=doc_coords)
+            if orig:
+                extra_lines.append(
+                    f"[ORIGIN & TRANSPORTATION DISTANCE FROM {home_loc}] {orig['summary_line']} "
+                    f"Distance band: {orig['distance_band']}. Recommended modes: {', '.join(orig['recommended_modes'])}."
+                )
         extra_context = "\n\n".join(extra_lines) if extra_lines else None
 
         # 6b. Agentic itinerary modification when user asks to change/add/remove/reschedule activity stops
@@ -281,7 +297,8 @@ async def travel_chatbot(request: schemas.ChatbotRequest):
 
         if is_edit_intent:
             try:
-                edit_res = apply_chat_itinerary_edit(
+                edit_res = await asyncio.to_thread(
+                    apply_chat_itinerary_edit,
                     query=request.question,
                     current_itinerary=request.current_itinerary,
                     destination=request.destination,
@@ -302,9 +319,10 @@ async def travel_chatbot(request: schemas.ChatbotRequest):
                 pass
 
         # 7. Retrieve the Top-K relevant chunks and generate grounded RAG answer
-        retrieved_chunks = retrieve_context(request.question, vector_store)
+        retrieved_chunks = await asyncio.to_thread(retrieve_context, request.question, vector_store)
 
-        answer = generate_grounded_response(
+        answer = await asyncio.to_thread(
+            generate_grounded_response,
             request.question,
             retrieved_chunks,
             request.chat_history,

@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import json
 from typing import Optional
@@ -256,7 +257,7 @@ async def plan_trip(
     logger.info("Planner started.")
 
     # 1. Extract travel requirements
-    extracted_data = extract_travel_requirements(prompt)
+    extracted_data = await asyncio.to_thread(extract_travel_requirements, prompt)
     requirements = normalize_travel_requirements(extracted_data)
     if start_date:
         requirements["start_date"] = start_date
@@ -294,7 +295,7 @@ async def plan_trip(
 
     # 4. Retrieve destination knowledge through the RAG pipeline
     chunks = chunk_destination_document(document)
-    embedded_chunks = embed_document_chunks(chunks)
+    embedded_chunks = await asyncio.to_thread(embed_document_chunks, chunks)
 
     vector_store = VectorStore()
     vector_store.add_documents(embedded_chunks)
@@ -305,12 +306,16 @@ async def plan_trip(
         tw_match = _re.search(r"Time window:\s*([^\n.]+)", prompt or "", _re.IGNORECASE)
         if tw_match and not requirements.get("time_window"):
             requirements["time_window"] = tw_match.group(1).strip()
+        tp_match = _re.search(r"Transport preference:\s*([^\n.]+)", prompt or "", _re.IGNORECASE)
+        if tp_match and not requirements.get("transport_preference"):
+            requirements["transport_preference"] = tp_match.group(1).strip()
         if home_location and not requirements.get("home_location"):
             requirements["home_location"] = home_location
         if home_currency and not requirements.get("budget_currency"):
             requirements["budget_currency"] = home_currency
 
         from services.seasonal import assess_destination_season
+        from services.origin_travel import compute_origin_travel
         raw_meta = getattr(document, "metadata", None)
         doc_coords = raw_meta.get("coordinates") if isinstance(raw_meta, dict) else None
         doc_lat = None
@@ -325,8 +330,27 @@ async def plan_trip(
         requirements["travel_season"] = seasonal_info["season_label"]
         requirements["seasonal_advisory"] = seasonal_info["advisory"]
 
+        origin_travel = (
+            await asyncio.to_thread(compute_origin_travel, home_location, destination, dest_coords=doc_coords)
+            if home_location
+            else None
+        )
+        if origin_travel:
+            requirements["origin_travel_summary"] = origin_travel.get("summary_line")
+            requirements["origin_distance_km"] = origin_travel.get("distance_km")
+
+        # Determine Google Routes travel_mode from transport preference
+        tp_low = (requirements.get("transport_preference") or "").lower()
+        default_travel_mode = "DRIVE"
+        if any(k in tp_low for k in ("bike", "motorcycle", "motorbike", "scooter", "two-wheeler", "two wheeler")):
+            default_travel_mode = "TWO_WHEELER"
+        elif any(k in tp_low for k in ("local transit", "public transit", "bus", "train", "rail", "metro", "shared rides")):
+            default_travel_mode = "TRANSIT"
+        elif "walk" in tp_low:
+            default_travel_mode = "WALK"
+
         # Use semantic retrieval + explicit structured local Places & Weather summary
-        retrieved_chunks = retrieve_context(prompt, vector_store, top_k=10)
+        retrieved_chunks = await asyncio.to_thread(retrieve_context, prompt, vector_store, top_k=10)
         rag_text = "\n\n".join(f"[{c.section}] {c.title}\n{c.content}" for c in retrieved_chunks)
 
         # Explicitly inject verified nearby sights, food spots (nearby/route/breaks), and live weather
@@ -369,11 +393,19 @@ async def plan_trip(
         extra_blocks.append(
             f"[SEASONAL CONTEXT FOR {seasonal_info['month_name'].upper()}]\nStatus: {seasonal_info['season_label']} ({seasonal_info['suitability']})\nAdvisory: {seasonal_info['advisory']}"
         )
+        if origin_travel or requirements.get("transport_preference"):
+            orig_lines = []
+            if origin_travel:
+                orig_lines.append(f"Journey from Hometown: {origin_travel['summary_line']} (band: {origin_travel['distance_band']})")
+            if requirements.get("transport_preference"):
+                orig_lines.append(f"Traveler Selected Transport: {requirements['transport_preference']}")
+            orig_lines.append("Plan Day 1 arrival logistics, inter-stop pacing, and practical local tips to match this transport mode.")
+            extra_blocks.append("[ORIGIN & TRANSPORTATION CONTEXT]\n" + "\n".join(orig_lines))
 
         context_str = "\n\n".join(extra_blocks + ([rag_text] if rag_text else []))
 
         # 5 & 6. Generate destination recommendations & day-wise itinerary
-        plan = generate_travel_plan(requirements, context_str)
+        plan = await asyncio.to_thread(generate_travel_plan, requirements, context_str)
 
         revision_attempts = 0
         original_versions = []
@@ -384,10 +416,13 @@ async def plan_trip(
         effective_max_revisions = MAX_REVISION_ATTEMPTS
 
         while revision_attempts <= effective_max_revisions:
-            plan = augment_plan_with_routes(plan, document)
+            for d_item in plan.get("itinerary", []):
+                if isinstance(d_item, dict) and not d_item.get("travel_mode"):
+                    d_item["travel_mode"] = default_travel_mode
+            plan = await asyncio.to_thread(augment_plan_with_routes, plan, document)
             plan = augment_plan_with_weather(plan, document, requirements)
             # Multi-constraint RAG evaluation
-            validation_result = validate_travel_plan(plan, requirements, context_str, document=document)
+            validation_result = await asyncio.to_thread(validate_travel_plan, plan, requirements, context_str, document=document)
 
             if validation_result.is_valid or not validation_result.violations:
                 break
@@ -436,7 +471,7 @@ async def plan_trip(
                 # Add validation result to requirements for revision
                 rev_reqs = dict(requirements)
                 rev_reqs["previous_violations"] = validation_result.violations
-                plan = generate_travel_plan(rev_reqs, context_str)
+                plan = await asyncio.to_thread(generate_travel_plan, rev_reqs, context_str)
 
         itinerary = plan.get("itinerary", [])
 
@@ -482,12 +517,15 @@ async def plan_trip(
 
         # 7. Generate B2B Quote
         effective_group_size = requirements.get("group_size") or group_size or 1
-        quote = generate_quote(
+        quote = await asyncio.to_thread(
+            generate_quote,
             itinerary=itinerary,
             group_size=effective_group_size,
             markup_percentage=markup_percentage,
             currency=currency,
             budget=budget,
+            transport_preference=requirements.get("transport_preference"),
+            origin_distance_km=origin_travel.get("distance_km") if origin_travel else None,
         )
 
         from ai.validator import apply_quote_evaluation
@@ -680,6 +718,7 @@ async def plan_trip(
             "hotel_options": hotel_options,
             "weather_summary": weather_summary,
             "seasonal_info": seasonal_info,
+            "origin_travel": origin_travel,
             "destination_overview": getattr(document, "overview", ""),
             "needs_stay": needs_stay,
             "food_spots": food_spots,

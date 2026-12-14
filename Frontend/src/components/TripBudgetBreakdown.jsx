@@ -20,6 +20,8 @@ export default function TripBudgetBreakdown({
   transportTier = 'standard',
   onChangeTransportTier = null,
   onBrowseStays = null,
+  originTravel = null,
+  transportPreference = null,
 }) {
   const nights = Math.max(duration - 1, 1);
   const safeBase = Math.max(accomCost + diningCost + transitCost + actsCost, 1);
@@ -216,11 +218,20 @@ export default function TripBudgetBreakdown({
         {/* 3. Getting Around */}
         <div style={{ paddingBottom: 14, borderBottom: '1px solid rgba(13,20,27,0.06)' }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
-            <strong style={{ fontSize: '0.86rem', color: '#0D141B' }}>3. Getting Around, Fuel & Parking</strong>
+            <strong style={{ fontSize: '0.86rem', color: '#0D141B' }}>3. Getting Around, Fuel & Transfers</strong>
             <span style={{ fontSize: '0.9rem', fontWeight: 700, color: '#0D141B' }}>
               {fmtCurrency(transitCost, currency)}
             </span>
           </div>
+          {(transportPreference || originTravel?.summary_line) && (
+            <div style={{ fontSize: '0.73rem', color: '#4B5563', marginBottom: 8, lineHeight: 1.45 }}>
+              {transportPreference && <span>Mode: <strong style={{ color: '#0D141B' }}>{transportPreference}</strong></span>}
+              {transportPreference && originTravel?.summary_line && <span> · </span>}
+              {originTravel?.summary_line && (
+                <span>{originTravel.summary_line.replace(/\*\*/g, '')}</span>
+              )}
+            </div>
+          )}
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(170px, 1fr))', gap: 8, fontSize: '0.74rem', color: '#4B5563', marginBottom: onChangeTransportTier ? 8 : 0 }}>
             <div style={{ backgroundColor: '#F9FAFB', padding: '8px 10px', borderRadius: 10 }}>
               Local Bus / Auto / Fuel: <strong>{fmtCurrency(localFuelFare, currency)}</strong>

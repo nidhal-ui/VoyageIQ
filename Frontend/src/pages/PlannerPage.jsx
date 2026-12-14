@@ -764,7 +764,21 @@ function ItineraryPanel({ plan, setPlan, onReset, onSave, onMenuOpen, shareWithC
     const defaultSel = plan.hotel_options?.find(h => h.selected);
     setSelectedHotelId(defaultSel ? defaultSel.id : null);
   }, [plan.hotel_options]);
-  const [transportTier, setTransportTier] = useState('chauffeur'); // 'chauffeur' | 'standard'
+  const [transportTier, setTransportTier] = useState(() => {
+    const baseTier = plan.quote?.base_costs?.baseline_tier;
+    if (baseTier === 'standard' || baseTier === 'chauffeur') return baseTier;
+    const tp = (plan.extracted_requirements?.transport_preference || '').toLowerCase();
+    return /local transit|public transit|shared|bus|train|rail|metro|bike|scooter|motorcycle/.test(tp) ? 'standard' : 'chauffeur';
+  });
+  useEffect(() => {
+    const baseTier = plan.quote?.base_costs?.baseline_tier;
+    if (baseTier === 'standard' || baseTier === 'chauffeur') {
+      setTransportTier(baseTier);
+    } else {
+      const tp = (plan.extracted_requirements?.transport_preference || '').toLowerCase();
+      setTransportTier(/local transit|public transit|shared|bus|train|rail|metro|bike|scooter|motorcycle/.test(tp) ? 'standard' : 'chauffeur');
+    }
+  }, [plan.quote?.base_costs?.baseline_tier, plan.extracted_requirements?.transport_preference]);
 
   const destination = plan.extracted_requirements?.destination || 'Your Destination';
   const duration = plan.extracted_requirements?.duration_days || plan.itinerary?.length || 1;
@@ -817,11 +831,11 @@ function ItineraryPanel({ plan, setPlan, onReset, onSave, onMenuOpen, shareWithC
 
   function handleClearHotel() {
     setSelectedHotelId(null);
-    const currentDining = plan.quote?.base_costs?.dining || 0;
-    const currentTransit = plan.quote?.base_costs?.transport || 0;
-    const currentActs = plan.quote?.base_costs?.activities || 0;
+    const currentDining = plan.quote?.base_costs?.dining ?? 0;
+    const currentTransit = plan.quote?.base_costs?.transport ?? 0;
+    const currentActs = plan.quote?.base_costs?.activities ?? 0;
     const newTotalBase = currentDining + currentTransit + currentActs;
-    const markupPct = plan.quote?.commission?.markup_percentage || 10;
+    const markupPct = plan.quote?.commission?.markup_percentage ?? 10;
     const markupAmt = Math.round(newTotalBase * (markupPct / 100));
     const newTotalPrice = newTotalBase + markupAmt;
 
@@ -866,12 +880,12 @@ function ItineraryPanel({ plan, setPlan, onReset, onSave, onMenuOpen, shareWithC
     setSelectedHotelId(hotel.id);
     const newAccomCost = hotel.price_per_night * nights;
 
-    const currentDining = plan.quote?.base_costs?.dining || Math.round((plan.quote?.base_costs?.total_base || 2000) * 0.20);
-    const currentTransit = plan.quote?.base_costs?.transport || Math.round((plan.quote?.base_costs?.total_base || 2000) * 0.20);
-    const currentActs = plan.quote?.base_costs?.activities || Math.round((plan.quote?.base_costs?.total_base || 2000) * 0.15);
+    const currentDining = plan.quote?.base_costs?.dining ?? Math.round((plan.quote?.base_costs?.total_base || 2000) * 0.20);
+    const currentTransit = plan.quote?.base_costs?.transport ?? Math.round((plan.quote?.base_costs?.total_base || 2000) * 0.20);
+    const currentActs = plan.quote?.base_costs?.activities ?? Math.round((plan.quote?.base_costs?.total_base || 2000) * 0.15);
 
     const newTotalBase = newAccomCost + currentDining + currentTransit + currentActs;
-    const markupPct = plan.quote?.commission?.markup_percentage || 10;
+    const markupPct = plan.quote?.commission?.markup_percentage ?? 10;
     const markupAmt = Math.round(newTotalBase * (markupPct / 100));
     const newTotalPrice = newTotalBase + markupAmt;
 
@@ -923,23 +937,30 @@ function ItineraryPanel({ plan, setPlan, onReset, onSave, onMenuOpen, shareWithC
 
   function handleToggleTransport(tier) {
     setTransportTier(tier);
-    const multiplier = tier === 'standard' ? 0.6 : 1.0;
-    const baseTransit = Math.round((plan.quote?.base_costs?.total_base || 2000) * 0.20 * multiplier);
+    const fallbackTransit = plan.quote?.base_costs?.transport ?? Math.round((plan.quote?.base_costs?.total_base || 2000) * 0.20);
+    const origTransport = plan.quote?.base_costs?.original_transport ?? fallbackTransit;
+    const baseTier = plan.quote?.base_costs?.baseline_tier || 'chauffeur';
+    const chauffeurTransit = baseTier === 'standard' ? Math.round(origTransport / 0.55) : origTransport;
+    const standardTransit = Math.round(chauffeurTransit * 0.55);
+    const baseTransit = tier === 'standard' ? standardTransit : chauffeurTransit;
 
     const currentAccom = selectedHotel ? (plan.quote?.base_costs?.accommodation ?? (selectedHotel.price_per_night * nights)) : 0;
-    const currentDining = plan.quote?.base_costs?.dining || Math.round((plan.quote?.base_costs?.total_base || 2000) * 0.20);
-    const currentActs = plan.quote?.base_costs?.activities || Math.round((plan.quote?.base_costs?.total_base || 2000) * 0.15);
+    const currentDining = plan.quote?.base_costs?.dining ?? Math.round((plan.quote?.base_costs?.total_base || 2000) * 0.20);
+    const currentActs = plan.quote?.base_costs?.activities ?? Math.round((plan.quote?.base_costs?.total_base || 2000) * 0.15);
 
     const newTotalBase = currentAccom + currentDining + baseTransit + currentActs;
-    const markupPct = plan.quote?.commission?.markup_percentage || 10;
+    const markupPct = plan.quote?.commission?.markup_percentage ?? 10;
     const markupAmt = Math.round(newTotalBase * (markupPct / 100));
     const newTotalPrice = newTotalBase + markupAmt;
 
+    const safeBase = Math.max(newTotalBase, 1);
     const updatedQuote = {
       ...plan.quote,
       base_costs: {
         ...plan.quote?.base_costs,
         transport: baseTransit,
+        original_transport: origTransport,
+        baseline_tier: baseTier,
         total_base: newTotalBase,
       },
       commission: {
@@ -953,11 +974,21 @@ function ItineraryPanel({ plan, setPlan, onReset, onSave, onMenuOpen, shareWithC
       per_person: Math.round(newTotalPrice / Math.max(groupSize, 1)),
       per_day: Math.round(newTotalPrice / Math.max(duration, 1)),
       expense_distribution: {
-        accommodation_pct: Math.round((currentAccom / newTotalBase) * 100),
-        dining_pct: Math.round((currentDining / newTotalBase) * 100),
-        transport_pct: Math.round((baseTransit / newTotalBase) * 100),
-        activities_pct: Math.round((currentActs / newTotalBase) * 100),
-      }
+        accommodation_pct: Math.round((currentAccom / safeBase) * 100),
+        dining_pct: Math.round((currentDining / safeBase) * 100),
+        transport_pct: Math.round((baseTransit / safeBase) * 100),
+        activities_pct: Math.round((currentActs / safeBase) * 100),
+      },
+      itemized_breakdown: {
+        ...plan.quote?.itemized_breakdown,
+        transport: {
+          ...plan.quote?.itemized_breakdown?.transport,
+          label: tier === 'standard' ? 'Local Transit & Shared Rides' : 'Private Cab / Car Transfers',
+          days: duration,
+          daily_rate: Math.round(baseTransit / Math.max(duration, 1)),
+          subtotal: baseTransit,
+        },
+      },
     };
 
     setPlan({
@@ -1009,9 +1040,9 @@ function ItineraryPanel({ plan, setPlan, onReset, onSave, onMenuOpen, shareWithC
   const perDay = plan.quote?.per_day ?? Math.round(totalPrice / Math.max(duration, 1));
 
   const accomCost = plan.quote?.base_costs?.accommodation ?? 0;
-  const diningCost = plan.quote?.base_costs?.dining || Math.round(baseCost * 0.20);
-  const transitCost = plan.quote?.base_costs?.transport || Math.round(baseCost * 0.20);
-  const actsCost = plan.quote?.base_costs?.activities || Math.round(baseCost * 0.15);
+  const diningCost = plan.quote?.base_costs?.dining ?? Math.round(baseCost * 0.20);
+  const transitCost = plan.quote?.base_costs?.transport ?? Math.round(baseCost * 0.20);
+  const actsCost = plan.quote?.base_costs?.activities ?? Math.round(baseCost * 0.15);
 
   const distribution = plan.quote?.expense_distribution || {
     accommodation_pct: 45,
@@ -1317,6 +1348,8 @@ function ItineraryPanel({ plan, setPlan, onReset, onSave, onMenuOpen, shareWithC
             transportTier={transportTier}
             onChangeTransportTier={handleToggleTransport}
             onBrowseStays={() => setTab('stays')}
+            originTravel={plan.origin_travel}
+            transportPreference={plan.extracted_requirements?.transport_preference}
           />
         )}
 
@@ -1505,10 +1538,12 @@ function ItineraryPanel({ plan, setPlan, onReset, onSave, onMenuOpen, shareWithC
                 </p>
                 {[
                   ['Destination', plan.extracted_requirements.destination],
+                  ['Origin & Distance', plan.origin_travel ? `${plan.origin_travel.origin_short || plan.origin_travel.origin} → ${Math.round(plan.origin_travel.distance_km).toLocaleString()} km${plan.origin_travel.drive_duration_text ? ` (${plan.origin_travel.drive_duration_text})` : ''}` : null],
+                  ['Travel & Transport', plan.extracted_requirements.transport_preference],
                   ['Travel Dates', plan.extracted_requirements.start_date ? `${plan.extracted_requirements.start_date}${plan.extracted_requirements.end_date ? ` → ${plan.extracted_requirements.end_date}` : ''}` : null],
                   ['Duration', `${duration} ${duration === 1 ? 'day' : 'days'} (${nights} nights)`],
                   ['Group size', `${groupSize} ${groupSize === 1 ? 'traveler' : 'travelers'}`],
-                  ['Travel style', travelStyle || 'Curated Atelier Discovery'],
+                  ['Travel style', travelStyle || 'Balanced Discovery'],
                   ['Target Budget', plan.extracted_requirements.budget_amount ? formatCurrency(plan.extracted_requirements.budget_amount, plan.extracted_requirements.budget_currency) : '—'],
                   ['Interests', plan.extracted_requirements.interests?.length > 0 ? plan.extracted_requirements.interests.join(', ') : '—'],
                 ].filter(([, v]) => v).map(([k, v]) => (
@@ -2082,8 +2117,9 @@ export default function PlannerPage({ onMenuOpen }) {
     const stayNote = isNoStay
       ? ' Staying with friends / no hotel needed.'
       : ' Include available nearby stays without pre-selecting.';
+    const transportNote = nextState.transport_preference ? ` Transport preference: ${nextState.transport_preference}.` : '';
     const interestsNote = nextState.interests?.length ? ` Interests: ${nextState.interests.join(', ')}.` : '';
-    const fullPrompt = `Plan a ${effectiveDuration}-day trip to ${nextState.destination} for ${effectiveGroup} travelers${nextState.budget_amount ? ` on a ${nextState.budget_amount} ${currencyCode} budget` : ''}. Travel style: ${nextState.travel_style || 'Balanced mix'}.${dateNote}${timeNote}${stayNote}${interestsNote}`;
+    const fullPrompt = `Plan a ${effectiveDuration}-day trip to ${nextState.destination} for ${effectiveGroup} travelers${nextState.budget_amount ? ` on a ${nextState.budget_amount} ${currencyCode} budget` : ''}. Travel style: ${nextState.travel_style || 'Balanced mix'}.${dateNote}${timeNote}${stayNote}${transportNote}${interestsNote}`;
 
     const result = await planTrip({
       prompt: fullPrompt,
@@ -2104,6 +2140,7 @@ export default function PlannerPage({ onMenuOpen }) {
           start_date: result.extracted_requirements?.start_date || nextState.start_date,
           end_date: result.extracted_requirements?.end_date || nextState.end_date,
           travel_style: result.extracted_requirements?.travel_style || nextState.travel_style,
+          transport_preference: result.extracted_requirements?.transport_preference || nextState.transport_preference,
         },
       };
       if (isNoStay && finalResult.hotel_options?.some(h => h.selected)) {
@@ -2676,7 +2713,7 @@ export default function PlannerPage({ onMenuOpen }) {
                 { label: 'Live weather & packing', prompt: `What is the current weather in ${plan.extracted_requirements?.destination || 'here'} and what should I pack?` },
                 { label: 'Curated boutique stays', prompt: `What are the best boutique and luxury hotel options in ${plan.extracted_requirements?.destination || 'here'}?` },
                 { label: 'Local dining & cafes', prompt: `What are the must-try local specialties, bakeries, and culinary spots in ${plan.extracted_requirements?.destination || 'here'}?` },
-                { label: 'Transit & getting around', prompt: `How should I travel around ${plan.extracted_requirements?.destination || 'here'} for sightseeing?` },
+                { label: 'Transit & getting around', prompt: `How should I travel to ${plan.extracted_requirements?.destination || 'here'} from my hometown and get around sightseeing?` },
                 { label: 'Hidden scenic viewpoints', prompt: `What are some peaceful scenic viewpoints and hidden gems in ${plan.extracted_requirements?.destination || 'here'} away from crowds?` },
               ].map((chip, cIdx) => (
                 <button

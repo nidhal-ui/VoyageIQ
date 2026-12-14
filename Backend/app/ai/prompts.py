@@ -29,6 +29,7 @@ Rules:
 13. Extract `needs_stay`: set `true` ONLY if the user explicitly asks for stays/hotels/accommodation, `false` ONLY if they explicitly say no stay/hotel, staying with friends/family, or a single 1-day "day trip" (NEVER treat a multi-day phrase like "3 day trip" as no stay!), and `null` if stays were not mentioned.
 14. Extract `is_question`: set `true` if the user is asking an informational question about the destination (e.g., weather, hotels, places to visit, food, packing, transport, or whether a budget is enough), otherwise `false`.
 15. Understand natural shorthand/typos like "1k rupees" (`budget_amount: 1000, budget_currency: "INR"`), "two days" (`duration_days: 2`), etc.
+16. Extract `transport_preference` ONLY if the traveler explicitly states how they want to travel or get around (e.g., "flight", "train", "bus", "own car", "bike", "motorcycle", "private cab", "public transit", "shared rides"); otherwise leave `null`.
 
 Return ONLY valid JSON.
 """

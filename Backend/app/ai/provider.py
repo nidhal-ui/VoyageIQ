@@ -233,7 +233,14 @@ class GeminiProvider:
             logger.warning("GEMINI_API_KEY is not set or is default. Gemini provider will be skipped in multi-provider fallback.")
             self.client = None
         else:
-            self.client = genai.Client(api_key=self.api_key)
+            timeout_ms = int(os.getenv("GEMINI_TIMEOUT_MS", "25000"))
+            self.client = genai.Client(
+                api_key=self.api_key,
+                http_options=types.HttpOptions(
+                    timeout=timeout_ms,
+                    retry_options=types.HttpRetryOptions(attempts=1),
+                ),
+            )
         self.registry = ModelRegistry()
 
         self.embedding_model = os.getenv("EMBEDDING_MODEL", "text-embedding-004")

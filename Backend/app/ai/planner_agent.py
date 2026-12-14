@@ -30,6 +30,7 @@ from ai.parser import normalize_travel_requirements
 from ai.planner import extract_travel_requirements
 from services.destination_resolver import resolve_destination
 from services.location_currency import infer_currency_from_location
+from services.origin_travel import compute_origin_travel
 from services.seasonal import assess_destination_season
 
 
@@ -326,6 +327,60 @@ def _detect_stay_preference(text: str) -> Optional[bool]:
     return None
 
 
+def _detect_transport_preference(text: str, pending_step: Optional[str] = None) -> Optional[str]:
+    """Detect traveler's transport preference from explicit phrases or an active transport prompt."""
+    low = (text or "").strip().lower()
+    if not low:
+        return None
+
+    exact_map = {
+        "flight + local cab": "Flight + Local Cab",
+        "flight + local cab / rental": "Flight + Local Cab / Rental",
+        "flight + public transit": "Flight + Public Transit",
+        "flight + private cab / car rental": "Flight + Private Cab / Car Rental",
+        "flight + shared rides": "Flight + Shared Rides",
+        "train / sleeper bus + local transit": "Train / Sleeper Bus + Local Transit",
+        "train / bus + local transit": "Train / Bus + Local Transit",
+        "bus / train + local rides": "Bus / Train + Local Rides",
+        "own car / self-drive": "Own Car / Self-Drive",
+        "self-drive car / private cab": "Self-Drive Car / Private Cab",
+        "long road trip (car / bike)": "Long Road Trip (Car / Bike)",
+        "bike / motorcycle": "Bike / Motorcycle",
+        "bike / scooter": "Bike / Scooter",
+        "private cab / chauffeur": "Private Cab / Chauffeur",
+        "private cab / auto": "Private Cab / Auto",
+        "local bus / metro": "Local Bus / Metro",
+    }
+    if low in exact_map:
+        return exact_map[low]
+
+    has_flight = contains_any_term(low, ("flight", "flights", "airline", "airlines", "fly", "flying", "plane", "airway", "indigo", "air india"))
+    has_train = contains_any_term(low, ("train", "trains", "rail", "railway", "vande bharat", "rajdhani", "sleeper"))
+    has_bus = contains_any_term(low, ("bus", "buses", "ksrtc", "volvo", "public transit", "local transit", "shared rides", "metro", "shuttle"))
+    has_bike = contains_any_term(low, ("bike", "bikes", "motorcycle", "motorbike", "two-wheeler", "two wheeler", "royal enfield", "scooter", "scooty"))
+    has_car = contains_any_term(low, ("own car", "self-drive", "self drive", "road trip", "my car", "driving", "car"))
+    has_cab = contains_any_term(low, ("private cab", "cab", "cabs", "taxi", "chauffeur", "car rental", "rental car", "innova", "auto"))
+
+    if has_flight and (has_train or has_bus):
+        return "Flight + Public Transit"
+    if has_flight and has_cab:
+        return "Flight + Local Cab"
+    if has_flight:
+        return "Flight + Local Transit"
+    if has_train or has_bus:
+        return "Train / Bus + Local Transit"
+    if has_bike and not has_cab:
+        return "Bike / Motorcycle"
+    if has_car and not has_cab:
+        return "Own Car / Self-Drive"
+    if has_cab:
+        return "Private Cab / Chauffeur"
+
+    if pending_step == "transport" and not low.endswith("?") and len(low.split()) <= 10:
+        return text.strip()
+    return None
+
+
 def _format_missing_summary(state: Dict[str, Any]) -> List[str]:
     missing = []
     if not state.get("destination"):
@@ -344,6 +399,8 @@ def _format_missing_summary(state: Dict[str, Any]) -> List[str]:
         missing.append("daily time window")
     if state.get("needs_stay") is None:
         missing.append("whether you need a stay")
+    if not state.get("transport_preference"):
+        missing.append("how you're traveling & getting around")
     return missing
 
 
@@ -352,6 +409,7 @@ async def _answer_question_with_rag(
     destination: str,
     chat_history: List[Dict[str, str]],
     start_date: Optional[str] = None,
+    home_location: Optional[str] = None,
 ) -> str:
     from rag.document_builder import build_destination_document
     from rag.chunker import chunk_destination_document
@@ -371,6 +429,13 @@ async def _answer_question_with_rag(
         extra_lines.append(
             f"[SEASONAL CONTEXT ({seasonal['month_name']})] {seasonal['season_label']}: {seasonal['advisory']}"
         )
+        if home_location:
+            doc_coords = (getattr(doc, "metadata", None) or {}).get("coordinates")
+            origin_info = compute_origin_travel(home_location, destination, dest_coords=doc_coords)
+            if origin_info:
+                extra_lines.append(
+                    f"[ORIGIN TRAVEL FROM HOMETOWN ({home_location})] {origin_info['summary_line']} Recommended modes: {', '.join(origin_info['recommended_modes'])}."
+                )
         if getattr(doc, "weather", None):
             w0 = doc.weather[0]
             extra_lines.append(
@@ -477,10 +542,16 @@ async def evaluate_planner_turn(
             pending_step = None
             dest_just_confirmed = True
 
+    is_transport_q = contains_any_term(text, (
+        "how to reach", "how far", "distance", "airport", "railway", "station",
+        "flight", "flights", "trains", "buses", "road condition", "getting there",
+    )) and (pending_step != "transport" or text.endswith("?") or bool(re.match(r"^(how|what|which|where|is|are|can|any)\b", text, re.IGNORECASE)))
+
     is_likely_rag_question = (
         text.endswith("?")
         or bool(re.match(r"^(what|which|where|when|how|why|can you|tell me|is it|are there)\b", text, re.IGNORECASE))
         or contains_any_term(text, ("weather", "rain", "temperature", "pack", "packing", "hotels", "stays", "restaurants", "food", "places to visit", "things to do"))
+        or is_transport_q
     ) and not re.search(r"\b\d{4}[-/]\d{1,2}[-/]\d{1,2}\b|\b\d{1,2}[-/]\d{1,2}[-/]\d{4}\b|\b(today|yesterday|tomorrow|tmrw|weekend|next week|next month|last week|last month|last year)\b", text, re.IGNORECASE)
 
     # Fast-path deterministic step answers & direct single-place inputs to avoid 10-30s LLM overhead
@@ -507,6 +578,8 @@ async def evaluate_planner_turn(
         elif pending_step == "time_window" and not is_changing_dest and _detect_time_window(text) is not None:
             skip_llm_extraction = True
         elif pending_step == "stay" and not is_changing_dest and _detect_stay_preference(text) is not None:
+            skip_llm_extraction = True
+        elif pending_step == "transport" and not is_changing_dest and _detect_transport_preference(text, pending_step="transport") is not None:
             skip_llm_extraction = True
         elif (
             not state.get("destination")
@@ -685,6 +758,17 @@ async def evaluate_planner_turn(
     if detected_stay is not None:
         state["needs_stay"] = detected_stay
 
+    detected_transport = _detect_transport_preference(text, pending_step=pending_step) if not is_likely_rag_question else None
+    if detected_transport is None and not is_likely_rag_question and raw_extracted.get("transport_preference"):
+        has_transport_mention = contains_any_term(
+            text,
+            ("flight", "fly", "airline", "train", "rail", "bus", "car", "bike", "motorcycle", "scooter", "cab", "taxi", "transit", "drive", "ride"),
+        )
+        if has_transport_mention:
+            detected_transport = str(raw_extracted["transport_preference"]).strip()
+    if detected_transport:
+        state["transport_preference"] = detected_transport
+
     if normalized.get("interests"):
         existing_int = list(state.get("interests") or [])
         for item in normalized["interests"]:
@@ -700,7 +784,7 @@ async def evaluate_planner_turn(
             not prev_destination
             and not is_changing_dest
             and not dur_val and not grp_val and not bud_val and not chosen_date
-            and not detected_style and not detected_tw and detected_stay is None
+            and not detected_style and not detected_tw and detected_stay is None and detected_transport is None
             and 1 <= len(words) <= 8 and len(text) > 2
             and not text.endswith("?")
         )
@@ -731,10 +815,14 @@ async def evaluate_planner_turn(
             # User explicitly asked to change destination without specifying the new one yet
             state.pop("destination", None)
             state.pop("unconfirmed_destination", None)
+            state.pop("origin_travel_summary", None)
+            state.pop("origin_distance_km", None)
         elif candidate_dest:
             if is_changing_dest:
                 state.pop("destination", None)
                 state.pop("unconfirmed_destination", None)
+                state.pop("origin_travel_summary", None)
+                state.pop("origin_distance_km", None)
             resolved = resolve_destination(candidate_dest)
             has_options_to_confirm = bool(
                 raw_extracted.get("is_destination_typo")
@@ -824,11 +912,16 @@ async def evaluate_planner_turn(
         detected_style is not None,
         detected_tw is not None,
         detected_stay is not None,
+        detected_transport is not None,
     ])
     is_question_intent = bool(raw_extracted.get("is_question")) or (
         text.endswith("?") and not just_gave_input
     ) or (
-        contains_any_term(text, ("weather", "rain", "temperature", "pack", "packing", "hotels", "stays", "restaurants", "food", "places to visit", "things to do"))
+        contains_any_term(text, (
+            "weather", "rain", "temperature", "pack", "packing", "hotels", "stays",
+            "restaurants", "food", "places to visit", "things to do",
+            "how to reach", "how far", "distance", "airport", "railway",
+        ))
         and not just_gave_input
     )
 
@@ -839,6 +932,7 @@ async def evaluate_planner_turn(
                 state["destination"],
                 history,
                 start_date=state.get("start_date"),
+                home_location=eff_home_loc,
             )
         except Exception:
             rag_answer = f"I checked {state['destination']}, though I hit a temporary snag fetching full details right now."
@@ -871,6 +965,8 @@ async def evaluate_planner_turn(
         noted_bits.append(f"**{bud_val:,} {state.get('budget_currency', 'USD')}** budget")
     if detected_style:
         noted_bits.append(f"**{detected_style}** style")
+    if detected_transport:
+        noted_bits.append(f"**{detected_transport}** travel mode")
     noted_prefix = f"Noted {', '.join(noted_bits)}!{seasonal_hint_note or ' '}" if noted_bits else ""
 
     # 5. Schema Readiness Gate — check every required schema field step by step!
@@ -987,6 +1083,48 @@ async def evaluate_planner_turn(
             "validation_errors": [],
         }
 
+    if not state.get("transport_preference"):
+        origin_info = compute_origin_travel(eff_home_loc, dest) if eff_home_loc else None
+        if origin_info:
+            state["origin_travel_summary"] = origin_info["summary_line"]
+            state["origin_distance_km"] = origin_info["distance_km"]
+            transport_prompt = (
+                f"{noted_prefix}{origin_info['summary_line']} "
+                f"How are you planning to travel to **{dest}** and get around during your trip?"
+            )
+            transport_options = origin_info["recommended_modes"]
+        elif eff_home_loc:
+            origin_city = eff_home_loc.split(",")[0].strip() or eff_home_loc
+            transport_prompt = (
+                f"{noted_prefix}Traveling from **{origin_city}** to **{dest}** — how are you planning to travel and get around?"
+            )
+            transport_options = [
+                "Flight + Local Cab / Rental",
+                "Train / Bus + Local Transit",
+                "Own Car / Self-Drive",
+                "Bike / Motorcycle",
+                "Private Cab / Chauffeur",
+            ]
+        else:
+            transport_prompt = f"{noted_prefix}How are you planning to travel to **{dest}** and get around during your trip?"
+            transport_options = [
+                "Flight + Local Cab / Rental",
+                "Train / Bus + Local Transit",
+                "Own Car / Self-Drive",
+                "Bike / Motorcycle",
+                "Private Cab / Chauffeur",
+            ]
+        return {
+            "status": "needs_input",
+            "ready_to_plan": False,
+            "next_step": "transport",
+            "assistant_message": transport_prompt,
+            "options": transport_options,
+            "show_date_picker": False,
+            "updated_state": state,
+            "validation_errors": [],
+        }
+
     state.pop("unconfirmed_destination", None)
 
     # All required fields present & validated! Final defense check on date
@@ -1013,7 +1151,7 @@ async def evaluate_planner_turn(
             f"All set! Putting together your **{state['duration_days']}-day** trip to **{dest}** "
             f"starting **{state['start_date']}** for **{state['group_size']}** traveler"
             f"{'s' if state['group_size'] != 1 else ''} ({state['budget_amount']} {state.get('budget_currency', 'USD')} budget, "
-            f"{state['travel_style']})..."
+            f"{state['travel_style']}, {state['transport_preference']})..."
         ),
         "options": [],
         "show_date_picker": False,

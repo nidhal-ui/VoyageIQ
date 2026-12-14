@@ -35,8 +35,10 @@ _RESOLVE_FIELD_MASK = (
     "places.formattedAddress,"
     "places.shortFormattedAddress,"
     "places.addressComponents,"
-    "places.types"
+    "places.types,"
+    "places.location"
 )
+_COORDS_CACHE: dict[str, tuple[float, dict[str, float]]] = {}
 
 
 def _clean_query(text: str) -> str:
@@ -244,7 +246,32 @@ def resolve_destination(raw_text: str) -> dict[str, Any]:
         }
 
     _RESOLVE_CACHE[cleaned] = (time.time(), result)
+    top_loc = (raw_places[0].get("location") or {}) if raw_places else {}
+    if top_loc.get("latitude") is not None and top_loc.get("longitude") is not None:
+        _COORDS_CACHE[cleaned] = (
+            time.time(),
+            {"lat": float(top_loc["latitude"]), "lng": float(top_loc["longitude"])},
+        )
     return result
+
+
+def get_place_location(query: str) -> dict[str, float] | None:
+    """Resolve approximate lat/lng coordinates for a city/destination via Google Places."""
+    cleaned = _clean_query(query)
+    if not cleaned:
+        return None
+    cached = _COORDS_CACHE.get(cleaned)
+    if cached and (time.time() - cached[0]) < _RESOLVE_CACHE_TTL_SEC:
+        return dict(cached[1])
+    raw_places = _search_google_places(query.strip(), max_results=1)
+    if not raw_places:
+        return None
+    loc = raw_places[0].get("location") or {}
+    if loc.get("latitude") is not None and loc.get("longitude") is not None:
+        coords = {"lat": float(loc["latitude"]), "lng": float(loc["longitude"])}
+        _COORDS_CACHE[cleaned] = (time.time(), coords)
+        return dict(coords)
+    return None
 
 
 def suggest_destinations(query: str) -> list[str]:

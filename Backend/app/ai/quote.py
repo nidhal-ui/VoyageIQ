@@ -1,6 +1,9 @@
 import json
+import logging
 from ai.provider import ai_provider
 from typing import List, Dict, Any
+
+logger = logging.getLogger(__name__)
 
 def generate_quote(
     itinerary: List[Dict[str, Any]],
@@ -8,11 +11,22 @@ def generate_quote(
     markup_percentage: float = 10.0,
     currency: str = "USD",
     budget: float = None,
+    transport_preference: str = None,
+    origin_distance_km: float = None,
 ) -> Dict[str, Any]:
     """
     Generate a B2B pricing quote for an itinerary.
     Output must clearly separate base supplier costs from the agent's commission.
     """
+    tp_low = (transport_preference or "").lower()
+    is_standard_tier = any(
+        k in tp_low for k in ("local transit", "public transit", "shared", "bus", "train", "rail", "metro", "bike", "scooter", "motorcycle")
+    )
+    baseline_tier = "standard" if is_standard_tier else "chauffeur"
+    transport_hint = f"\nChosen Transport Mode: {transport_preference}." if transport_preference else ""
+    if origin_distance_km is not None:
+        transport_hint += f" Origin distance from hometown: {round(origin_distance_km)} km."
+
     system_prompt = (
         "You are VoyageIQ's Expert B2B Pricing Engine powered by Qwen 3.\n"
         "Based on the provided day-by-day itinerary, group size, and agent markup percentage, "
@@ -20,8 +34,9 @@ def generate_quote(
         "IMPORTANT RULES:\n"
         f"1. Currency: Use {currency} as the currency code. "
         + (f"Client budget is {budget} {currency}; scale estimated costs realistically within this budget.\n" if budget else "Keep pricing realistic.\n")
-        + "2. Break down the estimated base costs (supplier costs) for accommodations, transport, and activities.\n"
-        "3. Apply the agent's markup percentage to the total base cost to calculate the agent's commission.\n"
+        + "2. Break down the estimated base costs (supplier costs) for accommodations, transport, and activities"
+        + (f" respecting transport mode ({transport_preference}).\n" if transport_preference else ".\n")
+        + "3. Apply the agent's markup percentage to the total base cost to calculate the agent's commission.\n"
         "4. Calculate the total client price (base cost + commission).\n"
         "5. Output MUST be valid JSON matching this schema exactly:\n"
         "{\n"
@@ -44,18 +59,18 @@ def generate_quote(
         {"role": "system", "content": system_prompt},
         {
             "role": "user",
-            "content": f"Itinerary:\n{json.dumps(itinerary, indent=2, default=str)}\n\nGroup Size: {group_size}\nMarkup Percentage: {markup_percentage}%\nCurrency: {currency}" + (f"\nBudget: {budget}" if budget else "")
+            "content": f"Itinerary:\n{json.dumps(itinerary, indent=2, default=str)}\n\nGroup Size: {group_size}\nMarkup Percentage: {markup_percentage}%\nCurrency: {currency}" + (f"\nBudget: {budget}" if budget else "") + transport_hint
         }
     ]
 
-    output_text = ai_provider.generate_json(
-        messages=messages,
-        task_type="fast"
-    )
-
     try:
+        output_text = ai_provider.generate_json(
+            messages=messages,
+            task_type="fast"
+        )
         data = json.loads(output_text)
-    except Exception:
+    except Exception as exc:
+        logger.warning("Quote LLM generation fell back to deterministic breakdown: %s", exc)
         data = {}
 
     if not isinstance(data, dict):
@@ -101,6 +116,8 @@ def generate_quote(
         "accommodation": accom_cost,
         "dining": dining_cost,
         "transport": trans_cost,
+        "original_transport": trans_cost,
+        "baseline_tier": baseline_tier,
         "activities": acts_cost,
         "total_base": total_base,
     }
@@ -124,6 +141,8 @@ def generate_quote(
             "days": duration_days,
             "daily_rate": round(trans_cost / duration_days, 2),
             "subtotal": trans_cost,
+            "mode_summary": transport_preference,
+            "origin_distance_km": origin_distance_km,
         },
         "activities": {
             "label": "Activities & Tickets",

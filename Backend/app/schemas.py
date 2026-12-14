@@ -931,6 +931,7 @@ class ChatbotRequest(BaseModel):
     question: str
     chat_history: list[dict] = Field(default_factory=list, description="List of previous messages in format [{'role': 'user', 'content': '...'}, ...]")
     current_itinerary: Optional[list[dict]] = Field(default=None, description="Optional current day-by-day itinerary so follow-ups can regenerate meals/stops live.")
+    home_location: Optional[str] = None
 
 
 class RetrievedChunkInfo(BaseModel):
@@ -1013,6 +1014,7 @@ class PlanTripResponse(BaseModel):
     hotel_options: list[dict] = Field(default_factory=list)
     weather_summary: Optional[dict] = None
     seasonal_info: Optional[dict] = None
+    origin_travel: Optional[dict] = None
     destination_overview: Optional[str] = ""
     needs_stay: Optional[bool] = None
     food_spots: Optional[dict] = None

@@ -302,6 +302,7 @@ def validate_travel_plan(
     semantic_reqs: Dict[str, Any] = {}
     for k in [
         "destination", "trip_type", "travel_style", "travel_season",
+        "transport_preference", "home_location",
         "budget_amount", "budget_currency", "interests",
         "must_do_activities", "food_preferences", "group_size", "number_of_travelers",
     ]:
