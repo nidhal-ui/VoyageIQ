@@ -309,8 +309,10 @@ async def plan_trip(
         tp_match = _re.search(r"Transport preference:\s*([^\n.]+)", prompt or "", _re.IGNORECASE)
         if tp_match and not requirements.get("transport_preference"):
             requirements["transport_preference"] = tp_match.group(1).strip()
-        if home_location and not requirements.get("home_location"):
-            requirements["home_location"] = home_location
+        orig_match = _re.search(r"Origin location:\s*([^\n.]+)", prompt or "", _re.IGNORECASE)
+        effective_origin_loc = (orig_match.group(1).strip() if orig_match else None) or home_location
+        if effective_origin_loc and not requirements.get("home_location"):
+            requirements["home_location"] = effective_origin_loc
         if home_currency and not requirements.get("budget_currency"):
             requirements["budget_currency"] = home_currency
 
@@ -330,24 +332,30 @@ async def plan_trip(
         requirements["travel_season"] = seasonal_info["season_label"]
         requirements["seasonal_advisory"] = seasonal_info["advisory"]
 
-        origin_travel = (
-            await asyncio.to_thread(compute_origin_travel, home_location, destination, dest_coords=doc_coords)
-            if home_location
-            else None
-        )
-        if origin_travel:
-            requirements["origin_travel_summary"] = origin_travel.get("summary_line")
-            requirements["origin_distance_km"] = origin_travel.get("distance_km")
-
         # Determine Google Routes travel_mode from transport preference
         tp_low = (requirements.get("transport_preference") or "").lower()
         default_travel_mode = "DRIVE"
         if any(k in tp_low for k in ("bike", "motorcycle", "motorbike", "scooter", "two-wheeler", "two wheeler")):
             default_travel_mode = "TWO_WHEELER"
-        elif any(k in tp_low for k in ("local transit", "public transit", "bus", "train", "rail", "metro", "shared rides")):
+        elif any(k in tp_low for k in ("local transit", "public transit", "bus", "train", "rail", "metro", "shared rides", "flight", "fly")):
             default_travel_mode = "TRANSIT"
         elif "walk" in tp_low:
             default_travel_mode = "WALK"
+
+        origin_travel = (
+            await asyncio.to_thread(
+                compute_origin_travel,
+                effective_origin_loc,
+                destination,
+                dest_coords=doc_coords,
+                travel_mode=default_travel_mode,
+            )
+            if effective_origin_loc
+            else None
+        )
+        if origin_travel:
+            requirements["origin_travel_summary"] = origin_travel.get("summary_line")
+            requirements["origin_distance_km"] = origin_travel.get("distance_km")
 
         # Use semantic retrieval + explicit structured local Places & Weather summary
         retrieved_chunks = await asyncio.to_thread(retrieve_context, prompt, vector_store, top_k=10)
@@ -502,8 +510,9 @@ async def plan_trip(
                 logger.error(f"Failed to persist final version: {e}")
                 raise e
 
-        if home_location:
-            requirements["home_location"] = home_location
+        if effective_origin_loc:
+            requirements["origin_location"] = effective_origin_loc
+            requirements["home_location"] = effective_origin_loc
 
         # Ensure duration_days and group_size are accurately reflected in requirements
         if not requirements.get("duration_days") and itinerary:
@@ -645,6 +654,7 @@ async def plan_trip(
         map_data = {
             "center": coords,
             "destination": destination,
+            "origin_travel": origin_travel,
             "attractions": [
                 {
                     "name": a.get("name"),

@@ -24,10 +24,20 @@ function getLocalTodayIso() {
  * @param {number} [params.client_id] — optional client ID for organizer flow
  * @returns {Promise<object>} — PlanTripResponse shape
  */
-export async function planTrip({ prompt, group_size = 1, markup_percentage = 10, start_date = null, client_id = null }) {
+export async function planTrip({
+  prompt,
+  group_size = 1,
+  markup_percentage = 10,
+  start_date = null,
+  client_id = null,
+  origin_location = null,
+  home_location = null,
+}) {
   const body = { prompt, group_size, markup_percentage, client_today: getLocalTodayIso() };
   if (start_date) body.start_date = start_date;
   if (client_id) body.client_id = client_id;
+  if (origin_location) body.origin_location = origin_location;
+  if (home_location) body.home_location = home_location;
   return api.post('/ai/plan-trip', body);
 }
 
@@ -52,6 +62,8 @@ export async function evaluatePlannerTurn({
   pending_step = null,
   pending_destination_options = [],
   chat_history = [],
+  origin_location = null,
+  home_location = null,
 }) {
   return api.post('/ai/planner/evaluate', {
     user_message,
@@ -60,6 +72,8 @@ export async function evaluatePlannerTurn({
     pending_destination_options,
     chat_history,
     client_today: getLocalTodayIso(),
+    ...(origin_location ? { origin_location } : {}),
+    ...(home_location ? { home_location } : {}),
   });
 }
 
@@ -92,12 +106,19 @@ export async function resolveDestination(query) {
  * @param {Array} chatHistory — previous messages [{role, content}]
  * @returns {Promise<object>} — ChatbotResponse shape
  */
-export async function chatWithPlanner(question, destination, chatHistory = [], currentItinerary = null) {
+export async function chatWithPlanner(
+  question,
+  destination,
+  chatHistory = [],
+  currentItinerary = null,
+  originLocation = null,
+) {
   return api.post('/ai/chat', {
     destination,
     question,
     chat_history: chatHistory,
     ...(currentItinerary ? { current_itinerary: currentItinerary } : {}),
+    ...(originLocation ? { origin_location: originLocation } : {}),
   });
 }
 

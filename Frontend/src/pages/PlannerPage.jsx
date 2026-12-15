@@ -2,9 +2,9 @@ import React, { useState, useRef, useEffect } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { Logo, Hamburger, Spinner, ErrorBanner, BottomLeftRoutes } from '../components/NavElements';
 import { planTrip, chatWithPlanner, resolveDestination, evaluatePlannerTurn, resolveAestheticLocationImage, getDestinationDocument, fetchPlacePhoto } from '../services/plannerService';
-import { tripsApi, itinerariesApi, clientsApi } from '../services/organizerService';
+import { tripsApi, itinerariesApi, clientsApi, userApi } from '../services/organizerService';
 import { useAuth } from '../context/AuthContext';
-import TripMapView from '../components/TripMapView';
+import TripMapView, { RouteMiniMap } from '../components/TripMapView';
 import TripBudgetBreakdown from '../components/TripBudgetBreakdown';
 import { formatCurrencyAmount, SUPPORTED_CURRENCY_OPTIONS } from '../utils/locationCurrency';
 
@@ -752,6 +752,7 @@ const THEMATIC_PALETTES = [
 
 function ItineraryPanel({ plan, setPlan, onReset, onSave, onMenuOpen, shareWithCommunity, setShareWithCommunity }) {
   const [tab, setTab] = useState('itinerary');
+  const [mapFocusMode, setMapFocusMode] = useState(null);
   const [saving, setSaving] = useState(false);
   const [showConciergeModal, setShowConciergeModal] = useState(false);
   const [conciergeNotes, setConciergeNotes] = useState('');
@@ -1186,6 +1187,77 @@ function ItineraryPanel({ plan, setPlan, onReset, onSave, onMenuOpen, shareWithC
         {/* ── ITINERARY TAB ── */}
         {tab === 'itinerary' && (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+            {/* Journey Route & Google Maps Navigation Strip */}
+            {plan.origin_travel && (
+              <div
+                style={{
+                  backgroundColor: '#FFFFFF',
+                  borderRadius: 14,
+                  padding: '12px 16px',
+                  border: '1px solid rgba(21,128,61,0.22)',
+                  boxShadow: '0 2px 10px rgba(13,20,27,0.04)',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 12,
+                  flexWrap: 'wrap',
+                }}
+              >
+                <div style={{ minWidth: 0 }}>
+                  <div style={{ fontSize: '0.67rem', fontWeight: 700, color: '#15803D', textTransform: 'uppercase', letterSpacing: '0.05em' }}>
+                    Journey Route Overview
+                  </div>
+                  <div style={{ fontSize: '0.84rem', fontWeight: 700, color: '#0D141B', marginTop: 2 }}>
+                    🏠 {plan.origin_travel.origin_short || plan.origin_travel.origin} → 📍 {plan.origin_travel.destination_short || destination}
+                    <span style={{ fontWeight: 500, color: '#4B5563' }}>
+                      {' '}· {Math.round(plan.origin_travel.distance_km || 0).toLocaleString()} km
+                      {plan.origin_travel.drive_duration_text ? ` (${plan.origin_travel.drive_duration_text})` : ''}
+                    </span>
+                  </div>
+                </div>
+                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMapFocusMode('journey');
+                      setTab('map');
+                    }}
+                    style={{
+                      padding: '6px 13px',
+                      borderRadius: 9999,
+                      border: '1px solid rgba(13,20,27,0.18)',
+                      backgroundColor: '#FFFFFF',
+                      color: '#0D141B',
+                      fontSize: '0.72rem',
+                      fontWeight: 600,
+                      cursor: 'pointer',
+                      fontFamily: 'inherit',
+                    }}
+                  >
+                    🛣️ View Route on Map
+                  </button>
+                  {plan.origin_travel.google_maps_directions_url && (
+                    <a
+                      href={plan.origin_travel.google_maps_directions_url}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      style={{
+                        padding: '6px 13px',
+                        borderRadius: 9999,
+                        backgroundColor: '#0D141B',
+                        color: '#F2EBE4',
+                        fontSize: '0.72rem',
+                        fontWeight: 700,
+                        textDecoration: 'none',
+                      }}
+                    >
+                      Start Directions in Google Maps ↗
+                    </a>
+                  )}
+                </div>
+              </div>
+            )}
+
             {/* Quick Stays Carousel in Itinerary */}
             <CuratedStaysSelector
               hotels={hotelOptions}
@@ -1359,6 +1431,10 @@ function ItineraryPanel({ plan, setPlan, onReset, onSave, onMenuOpen, shareWithC
             mapData={plan.map_data}
             destination={destination}
             selectedHotel={selectedHotel}
+            originTravel={plan.origin_travel}
+            transportPreference={plan.extracted_requirements?.transport_preference}
+            itinerary={plan.itinerary}
+            preferredViewMode={mapFocusMode}
           />
         )}
 
@@ -1677,6 +1753,8 @@ export default function PlannerPage({ onMenuOpen }) {
   const [customDateInput, setCustomDateInput] = useState('');
   const [customBudgetAmount, setCustomBudgetAmount] = useState('');
   const [customBudgetCurrency, setCustomBudgetCurrency] = useState('');
+  const [customOriginInput, setCustomOriginInput] = useState('');
+  const [saveOriginAsHome, setSaveOriginAsHome] = useState(true);
   const answeredMsgIdsRef = useRef(new Set());
   const chatRef = useRef(null);
 
@@ -1941,7 +2019,15 @@ export default function PlannerPage({ onMenuOpen }) {
 
   function markAllOptionsAnswered(prevMsgs, chosenText = null, matchExact = false, targetIdx = null) {
     return prevMsgs.map((m, i) => {
-      const hasInteractive = Boolean((m.suggestions && m.suggestions.length > 0) || m.isDateChoice || m.showDatePicker);
+      const hasInteractive = Boolean(
+        (m.suggestions && m.suggestions.length > 0) ||
+        m.isDateChoice ||
+        m.showDatePicker ||
+        m.showBudgetInput ||
+        m.step === 'budget' ||
+        m.showOriginInput ||
+        m.step === 'origin'
+      );
       if (!m.answered && hasInteractive) {
         const isTarget = targetIdx !== null ? i === targetIdx : true;
         const picked = isTarget && chosenText && (!matchExact || m.suggestions?.includes(chosenText))
@@ -2066,7 +2152,7 @@ export default function PlannerPage({ onMenuOpen }) {
     setAccumulatedReqs(nextState);
     const nextStep = evalRes.next_step || null;
     setPendingAgentStep(nextStep);
-    const nextOpts = nextStep === 'destination' && Array.isArray(evalRes.options) ? evalRes.options : [];
+    const nextOpts = (nextStep === 'destination' || nextStep === 'origin') && Array.isArray(evalRes.options) ? evalRes.options : [];
     setPendingDestOptions(nextOpts);
 
     if (evalRes.status === 'needs_confirmation' && nextOpts.length > 0) {
@@ -2084,6 +2170,9 @@ export default function PlannerPage({ onMenuOpen }) {
         setCustomBudgetAmount('');
         setCustomBudgetCurrency(nextState.home_currency || '');
       }
+      if (nextStep === 'origin' || evalRes.show_origin_input) {
+        setCustomOriginInput('');
+      }
       setTyping(false);
       setMessages(prev => [
         ...prev,
@@ -2094,6 +2183,10 @@ export default function PlannerPage({ onMenuOpen }) {
           showDatePicker: Boolean(evalRes.show_date_picker),
           isDateChoice: Boolean(evalRes.show_date_picker || nextStep === 'date'),
           showBudgetInput: Boolean(evalRes.show_budget_input || nextStep === 'budget'),
+          showOriginInput: Boolean(evalRes.show_origin_input || nextStep === 'origin'),
+          needsHomeLocationCta: Boolean(evalRes.needs_home_location_cta),
+          homeLocation: nextState.home_location || null,
+          originTravel: evalRes.origin_travel || null,
           homeCurrency: nextState.home_currency || null,
           step: nextStep,
           pendingContext: nextState,
@@ -2117,15 +2210,19 @@ export default function PlannerPage({ onMenuOpen }) {
     const stayNote = isNoStay
       ? ' Staying with friends / no hotel needed.'
       : ' Include available nearby stays without pre-selecting.';
+    const effectiveOrigin = nextState.origin_location || nextState.home_location || null;
+    const originNote = effectiveOrigin ? ` Origin location: ${effectiveOrigin}.` : '';
     const transportNote = nextState.transport_preference ? ` Transport preference: ${nextState.transport_preference}.` : '';
     const interestsNote = nextState.interests?.length ? ` Interests: ${nextState.interests.join(', ')}.` : '';
-    const fullPrompt = `Plan a ${effectiveDuration}-day trip to ${nextState.destination} for ${effectiveGroup} travelers${nextState.budget_amount ? ` on a ${nextState.budget_amount} ${currencyCode} budget` : ''}. Travel style: ${nextState.travel_style || 'Balanced mix'}.${dateNote}${timeNote}${stayNote}${transportNote}${interestsNote}`;
+    const fullPrompt = `Plan a ${effectiveDuration}-day trip to ${nextState.destination} for ${effectiveGroup} travelers${nextState.budget_amount ? ` on a ${nextState.budget_amount} ${currencyCode} budget` : ''}. Travel style: ${nextState.travel_style || 'Balanced mix'}.${dateNote}${timeNote}${stayNote}${originNote}${transportNote}${interestsNote}`;
 
     const result = await planTrip({
       prompt: fullPrompt,
       group_size: effectiveGroup,
       markup_percentage: 10,
       start_date: nextState.start_date || null,
+      origin_location: effectiveOrigin,
+      home_location: nextState.home_location || effectiveOrigin,
     });
     setTyping(false);
 
@@ -2140,6 +2237,7 @@ export default function PlannerPage({ onMenuOpen }) {
           start_date: result.extracted_requirements?.start_date || nextState.start_date,
           end_date: result.extracted_requirements?.end_date || nextState.end_date,
           travel_style: result.extracted_requirements?.travel_style || nextState.travel_style,
+          origin_location: result.extracted_requirements?.origin_location || effectiveOrigin,
           transport_preference: result.extracted_requirements?.transport_preference || nextState.transport_preference,
         },
       };
@@ -2156,7 +2254,11 @@ export default function PlannerPage({ onMenuOpen }) {
         ...prev,
         {
           role: 'ai',
-          text: `Here’s your ${effectiveDuration}-day plan for **${destTitle}**.\n\n${stayHint}\n\nAsk me about the weather, food spots, stays, or any day edits anytime.`,
+          text: `Here’s your ${effectiveDuration}-day plan for **${destTitle}**.\n\n${stayHint}\n\nCheck the **Map** tab for your best routes & local spots, or ask me about weather, food stops, stays, or any day edits anytime.`,
+          postPlanDirectionsUrl: finalResult.origin_travel?.google_maps_directions_url || null,
+          postPlanOriginSummary: finalResult.origin_travel
+            ? `${finalResult.origin_travel.origin_short || finalResult.origin_travel.origin} → ${finalResult.origin_travel.destination_short || destTitle} (${Math.round(finalResult.origin_travel.distance_km || 0).toLocaleString()} km)`
+            : null,
         },
       ]);
     } else {
@@ -2170,7 +2272,7 @@ export default function PlannerPage({ onMenuOpen }) {
     }
   }
 
-  async function handleOptionSelect(sug, msg, msgIdx, { isCalendarDate = false, isBudgetInput = false } = {}) {
+  async function handleOptionSelect(sug, msg, msgIdx, { isCalendarDate = false, isBudgetInput = false, isOriginInput = false } = {}) {
     if (answeredMsgIdsRef.current.has(msgIdx) || loading || typing || msg.answered || msgIdx < messages.length - 1) return;
     answeredMsgIdsRef.current.add(msgIdx);
 
@@ -2207,6 +2309,12 @@ export default function PlannerPage({ onMenuOpen }) {
     if (isBudgetInput) {
       setCustomBudgetAmount('');
     }
+    if (isOriginInput) {
+      setCustomOriginInput('');
+      if (user && saveOriginAsHome && !msg.homeLocation && sug.trim()) {
+        userApi.updatePreferences({ home_location: sug.trim() }).catch(() => {});
+      }
+    }
 
     const updatedHistory = [...markAllOptionsAnswered(messages, sug, false, msgIdx), { role: 'user', text: displayText }];
     setMessages(updatedHistory);
@@ -2242,7 +2350,13 @@ export default function PlannerPage({ onMenuOpen }) {
         role: (m.role === 'ai' || m.role === 'agent') ? 'assistant' : m.role,
         content: m.text
       }));
-      const chatRes = await chatWithPlanner(customText, chatDestination, formattedHistory, plan?.itinerary || null);
+      const chatRes = await chatWithPlanner(
+        customText,
+        chatDestination,
+        formattedHistory,
+        plan?.itinerary || null,
+        accumulatedReqs?.origin_location || plan?.extracted_requirements?.origin_location || accumulatedReqs?.home_location || null,
+      );
       setTyping(false);
       applyChatUpdatesToPlan(chatRes);
       setMessages(prev => [...prev, { role: 'ai', text: chatRes.chatbot_answer }]);
@@ -2270,7 +2384,13 @@ export default function PlannerPage({ onMenuOpen }) {
           role: (m.role === 'ai' || m.role === 'agent') ? 'assistant' : m.role,
           content: m.text
         }));
-        const chatRes = await chatWithPlanner(trimmed, chatDestination, formattedHistory, plan.itinerary || null);
+        const chatRes = await chatWithPlanner(
+          trimmed,
+          chatDestination,
+          formattedHistory,
+          plan.itinerary || null,
+          accumulatedReqs?.origin_location || plan.extracted_requirements?.origin_location || accumulatedReqs?.home_location || null,
+        );
         setTyping(false);
         applyChatUpdatesToPlan(chatRes);
         setMessages(prev => [...prev, { role: 'ai', text: chatRes.chatbot_answer }]);
@@ -2313,6 +2433,7 @@ export default function PlannerPage({ onMenuOpen }) {
     setCustomDateInput('');
     setCustomBudgetAmount('');
     setCustomBudgetCurrency('');
+    setCustomOriginInput('');
     setMessages(INITIAL_MESSAGES);
     setError('');
   }
@@ -2486,7 +2607,33 @@ export default function PlannerPage({ onMenuOpen }) {
                       }}
                     >
                       <FormattedMessage text={msg.text} />
-                      {((msg.suggestions && msg.suggestions.length > 0) || msg.isDateChoice || msg.showDatePicker || msg.showBudgetInput || msg.step === 'budget') && (() => {
+                      {msg.originTravel && (
+                        <RouteMiniMap originTravel={msg.originTravel} compact height={170} />
+                      )}
+                      {msg.postPlanDirectionsUrl && (
+                        <div style={{ marginTop: 10, display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                          <a
+                            href={msg.postPlanDirectionsUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            style={{
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                              gap: 6,
+                              padding: '6px 13px',
+                              borderRadius: 9999,
+                              backgroundColor: '#0D141B',
+                              color: '#F2EBE4',
+                              fontSize: '0.74rem',
+                              fontWeight: 700,
+                              textDecoration: 'none',
+                            }}
+                          >
+                            <span>Start Directions in Google Maps{msg.postPlanOriginSummary ? ` (${msg.postPlanOriginSummary})` : ''} ↗</span>
+                          </a>
+                        </div>
+                      )}
+                      {((msg.suggestions && msg.suggestions.length > 0) || msg.isDateChoice || msg.showDatePicker || msg.showBudgetInput || msg.step === 'budget' || msg.showOriginInput || msg.step === 'origin') && (() => {
                         const isDisabled = Boolean(msg.answered) || idx < messages.length - 1;
                         const defaultCurr = msg.homeCurrency || '';
                         const chosenBudgetCurr = (customBudgetCurrency || defaultCurr).trim().toUpperCase();
@@ -2496,6 +2643,12 @@ export default function PlannerPage({ onMenuOpen }) {
                           if (!canSubmitBudget) return;
                           const label = `${Math.round(numericBudget)} ${chosenBudgetCurr}`;
                           handleOptionSelect(label, msg, idx, { isBudgetInput: true });
+                        };
+                        const cleanOriginVal = customOriginInput.trim();
+                        const canSubmitOrigin = !isDisabled && cleanOriginVal.length >= 2;
+                        const submitOriginFill = () => {
+                          if (!canSubmitOrigin) return;
+                          handleOptionSelect(cleanOriginVal, msg, idx, { isOriginInput: true });
                         };
                         return (
                           <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginTop: 10 }}>
@@ -2661,6 +2814,80 @@ export default function PlannerPage({ onMenuOpen }) {
                                 >
                                   Use Budget
                                 </button>
+                              </div>
+                            )}
+                            {(msg.showOriginInput || msg.step === 'origin') && !isDisabled && (
+                              <div style={{ display: 'flex', flexDirection: 'column', gap: 7, marginTop: 4 }}>
+                                <div style={{ display: 'flex', alignItems: 'center', gap: 7, flexWrap: 'wrap' }}>
+                                  <input
+                                    type="text"
+                                    disabled={isDisabled}
+                                    value={customOriginInput}
+                                    onChange={(e) => setCustomOriginInput(e.target.value)}
+                                    onKeyDown={(e) => {
+                                      if (e.key === 'Enter') {
+                                        e.preventDefault();
+                                        submitOriginFill();
+                                      }
+                                    }}
+                                    placeholder={msg.homeLocation ? 'Or type another starting city/town…' : 'Enter starting city/town (e.g. Kochi, Mumbai)'}
+                                    style={{
+                                      flex: '1 1 165px',
+                                      minWidth: 140,
+                                      padding: '6px 10px',
+                                      borderRadius: 10,
+                                      border: '1px solid rgba(13,20,27,0.2)',
+                                      backgroundColor: '#FFFFFF',
+                                      color: '#0D141B',
+                                      fontSize: '0.78rem',
+                                      fontFamily: 'inherit',
+                                      outline: 'none',
+                                    }}
+                                  />
+                                  <button
+                                    type="button"
+                                    disabled={!canSubmitOrigin}
+                                    onClick={submitOriginFill}
+                                    style={{
+                                      padding: '6px 12px',
+                                      borderRadius: 10,
+                                      border: 'none',
+                                      backgroundColor: canSubmitOrigin ? '#0D141B' : 'rgba(13,20,27,0.12)',
+                                      color: canSubmitOrigin ? '#F2EBE4' : '#6B7280',
+                                      fontSize: '0.76rem',
+                                      fontWeight: 600,
+                                      cursor: canSubmitOrigin ? 'pointer' : 'not-allowed',
+                                    }}
+                                  >
+                                    Use Start City
+                                  </button>
+                                </div>
+                                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap', fontSize: '0.72rem', color: '#4B5563' }}>
+                                  {user && !msg.homeLocation && (
+                                    <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
+                                      <input
+                                        type="checkbox"
+                                        checked={saveOriginAsHome}
+                                        onChange={(e) => setSaveOriginAsHome(e.target.checked)}
+                                      />
+                                      <span>Also save as my Home Location</span>
+                                    </label>
+                                  )}
+                                  {msg.needsHomeLocationCta && (
+                                    <a
+                                      href={user ? '/profile' : '/login'}
+                                      target={user ? '_blank' : undefined}
+                                      rel={user ? 'noopener noreferrer' : undefined}
+                                      style={{
+                                        color: '#0D141B',
+                                        fontWeight: 700,
+                                        textDecoration: 'underline',
+                                      }}
+                                    >
+                                      {user ? 'Add Home Location in Profile ↗' : 'Log in & set Home Location →'}
+                                    </a>
+                                  )}
+                                </div>
                               </div>
                             )}
                           </div>

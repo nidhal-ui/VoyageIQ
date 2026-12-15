@@ -28,7 +28,7 @@ from ai.date_utils import (
 from ai.nlp_utils import contains_any_term, detect_destination_change_intent
 from ai.parser import normalize_travel_requirements
 from ai.planner import extract_travel_requirements
-from services.destination_resolver import resolve_destination
+from services.destination_resolver import get_place_location, resolve_destination
 from services.location_currency import infer_currency_from_location
 from services.origin_travel import compute_origin_travel
 from services.seasonal import assess_destination_season
@@ -381,6 +381,80 @@ def _detect_transport_preference(text: str, pending_step: Optional[str] = None) 
     return None
 
 
+def _detect_origin_location(text: str, pending_step: Optional[str] = None, home_location: Optional[str] = None) -> Optional[str]:
+    """
+    Detect an explicit starting location from user text, or sentinel markers when
+    answering the active 'origin' prompt ('__USE_HOME__', '__MISSING__', '__ASK_DIFFERENT__').
+    """
+    raw = (text or "").strip()
+    if not raw:
+        return "__MISSING__" if pending_step == "origin" else None
+    low = raw.lower()
+
+    if pending_step == "origin":
+        if home_location and (
+            low.startswith("use home:")
+            or low.startswith("yes, start from")
+            or bool(re.match(r"^(yes|yeah|yep|yup|sure|ok|okay|same|home|use\s+home|my\s+home|home\s+location|start\s+from\s+home)\b", low))
+        ):
+            return "__USE_HOME__"
+        if re.match(r"^(skip|none|no\b|nope|nah|don'?t\s+know|dont\s+know|not\s+sure|anywhere|no\s+home|idk|no\s+start)", low):
+            if re.search(r"\b(?:different|another|other)\b", low):
+                return "__ASK_DIFFERENT__"
+            return "__MISSING__"
+        if re.match(r"^(?:use\s+(?:a\s+)?(?:different|another|other)|different\s+(?:location|city|place)|somewhere\s+else)\s*$", low):
+            return "__ASK_DIFFERENT__"
+        cleaned = re.sub(
+            r"^(?:i\s+am\s+starting\s+from|i'?m\s+starting\s+from|starting\s+from|departing\s+from|start\s+from|coming\s+from|travell?ing\s+from|starting\s+at|from|at|origin\s*:?|my\s+(?:home|location)\s+is)\s+",
+            "",
+            raw,
+            flags=re.IGNORECASE,
+        ).strip(" ,.!?")
+        if cleaned and not cleaned.endswith("?"):
+            return cleaned
+        return None
+
+    # Outside pending_step=='origin': capture only clear origin patterns, never dates/times/stays
+    bad_from_tokens = (
+        "tomorrow", "tmrw", "today", "yesterday", "tonight", "weekend", "next ", "this ", "last ",
+        "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
+        "friend", "friends", "hotel", "stay", "morning", "evening", "afternoon", "night",
+        "₹", "$", "€", "£",
+    )
+    m_explicit = re.search(
+        r"(?:\b(?:starting|departing|travell?ing|coming)\s+from|\bmy\s+hometown\s+is|\borigin\s*:)\s+([A-Za-z][A-Za-z\s,.-]{1,80}?)(?=\s+(?:to|for|on|with|in|starting|budget|by|at|\d)|[.,!?]|$)",
+        raw,
+        re.IGNORECASE,
+    )
+    if m_explicit:
+        cand = m_explicit.group(1).strip(" ,.-")
+        if cand and not any(cand.lower().startswith(b) for b in bad_from_tokens):
+            return cand
+
+    m_pair = re.search(
+        r"\bfrom\s+([A-Za-z][A-Za-z\s.-]{1,40}?)\s+to\s+[A-Za-z][A-Za-z\s.-]{1,60}",
+        raw,
+        re.IGNORECASE,
+    )
+    if m_pair:
+        cand = m_pair.group(1).strip(" ,.-")
+        if cand and not any(cand.lower().startswith(b) for b in bad_from_tokens) and not re.match(r"^\d", cand):
+            return cand
+
+    return None
+
+
+def _transport_mode_for_routes(transport_pref: Optional[str]) -> str:
+    tp_low = (transport_pref or "").lower()
+    if any(k in tp_low for k in ("bike", "motorcycle", "motorbike", "scooter", "two-wheeler", "two wheeler")):
+        return "TWO_WHEELER"
+    if any(k in tp_low for k in ("local transit", "public transit", "bus", "train", "rail", "metro", "shared rides", "flight", "fly")):
+        return "TRANSIT"
+    if "walk" in tp_low:
+        return "WALK"
+    return "DRIVE"
+
+
 def _format_missing_summary(state: Dict[str, Any]) -> List[str]:
     missing = []
     if not state.get("destination"):
@@ -399,6 +473,8 @@ def _format_missing_summary(state: Dict[str, Any]) -> List[str]:
         missing.append("daily time window")
     if state.get("needs_stay") is None:
         missing.append("whether you need a stay")
+    if not state.get("origin_confirmed"):
+        missing.append("where you are starting from")
     if not state.get("transport_preference"):
         missing.append("how you're traveling & getting around")
     return missing
@@ -464,6 +540,7 @@ async def evaluate_planner_turn(
     client_today: Optional[str] = None,
     home_location: Optional[str] = None,
     home_currency: Optional[str] = None,
+    origin_location: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Evaluate a planner turn against the full requirement schema and decide
@@ -484,6 +561,9 @@ async def evaluate_planner_turn(
         state["home_location"] = eff_home_loc
     if eff_home_curr:
         state["home_currency"] = eff_home_curr
+    if origin_location and str(origin_location).strip():
+        state["origin_location"] = str(origin_location).strip()
+        state["origin_confirmed"] = True
 
     # 1. Handle simple greeting before any requirements exist
     if (
@@ -542,6 +622,19 @@ async def evaluate_planner_turn(
             pending_step = None
             dest_just_confirmed = True
 
+    origin_just_confirmed = False
+    if pending_step == "origin" and pending_opts and not any(o.startswith("Use Home:") for o in pending_opts):
+        if text.startswith('Keep "') and text.endswith('"'):
+            state["origin_location"] = text[6:-1].strip()
+            state["origin_confirmed"] = True
+            pending_step = None
+            origin_just_confirmed = True
+        elif text in pending_opts:
+            state["origin_location"] = text
+            state["origin_confirmed"] = True
+            pending_step = None
+            origin_just_confirmed = True
+
     is_transport_q = contains_any_term(text, (
         "how to reach", "how far", "distance", "airport", "railway", "station",
         "flight", "flights", "trains", "buses", "road condition", "getting there",
@@ -561,6 +654,7 @@ async def evaluate_planner_turn(
     )
     skip_llm_extraction = (
         dest_just_confirmed
+        or origin_just_confirmed
         or (is_changing_dest and bool(switch_dest_target) and not has_other_cues)
         or (bool(is_likely_rag_question) and bool(state.get("destination")) and not is_changing_dest)
     )
@@ -578,6 +672,8 @@ async def evaluate_planner_turn(
         elif pending_step == "time_window" and not is_changing_dest and _detect_time_window(text) is not None:
             skip_llm_extraction = True
         elif pending_step == "stay" and not is_changing_dest and _detect_stay_preference(text) is not None:
+            skip_llm_extraction = True
+        elif pending_step == "origin" and not is_changing_dest and not is_likely_rag_question:
             skip_llm_extraction = True
         elif pending_step == "transport" and not is_changing_dest and _detect_transport_preference(text, pending_step="transport") is not None:
             skip_llm_extraction = True
@@ -769,6 +865,50 @@ async def evaluate_planner_turn(
     if detected_transport:
         state["transport_preference"] = detected_transport
 
+    # Detect starting origin location (explicitly mentioned early OR answered during origin step)
+    origin_sentinel = None
+    detected_origin_name = None
+    if not origin_just_confirmed and not is_likely_rag_question and not is_changing_dest:
+        orig_raw = _detect_origin_location(text, pending_step=pending_step, home_location=eff_home_loc)
+        if orig_raw == "__USE_HOME__" and eff_home_loc:
+            state["origin_location"] = eff_home_loc
+            state["origin_confirmed"] = True
+            state.pop("transport_preference", None)
+            origin_just_confirmed = True
+        elif orig_raw in ("__MISSING__", "__ASK_DIFFERENT__"):
+            origin_sentinel = orig_raw
+        elif orig_raw:
+            orig_resolved = resolve_destination(orig_raw)
+            orig_coords = get_place_location(orig_resolved.get("canonical") or orig_raw)
+            if not orig_coords:
+                orig_coords = get_place_location(orig_raw)
+            if orig_coords:
+                detected_origin_name = orig_resolved.get("canonical") or orig_raw
+                if state.get("origin_location") != detected_origin_name:
+                    state.pop("transport_preference", None)
+                state["origin_location"] = detected_origin_name
+                state["origin_confirmed"] = True
+                origin_just_confirmed = True
+            elif pending_step == "origin":
+                orig_sugs = list(dict.fromkeys(
+                    ([orig_resolved.get("did_you_mean")] if orig_resolved.get("did_you_mean") else [])
+                    + list(orig_resolved.get("suggestions") or [])
+                ))[:5]
+                if orig_sugs:
+                    pill_opts = orig_sugs + ([f'Keep "{orig_raw}"'] if orig_raw.lower() not in [s.lower() for s in orig_sugs] else [])
+                    return {
+                        "status": "needs_confirmation",
+                        "ready_to_plan": False,
+                        "next_step": "origin",
+                        "assistant_message": f'I found a few matches for **{orig_raw}** — please pick your starting city/town:',
+                        "options": pill_opts,
+                        "show_date_picker": False,
+                        "show_origin_input": True,
+                        "updated_state": state,
+                        "validation_errors": [],
+                    }
+                origin_sentinel = "__INVALID__"
+
     if normalized.get("interests"):
         existing_int = list(state.get("interests") or [])
         for item in normalized["interests"]:
@@ -932,7 +1072,7 @@ async def evaluate_planner_turn(
                 state["destination"],
                 history,
                 start_date=state.get("start_date"),
-                home_location=eff_home_loc,
+                home_location=state.get("origin_location") or eff_home_loc,
             )
         except Exception:
             rag_answer = f"I checked {state['destination']}, though I hit a temporary snag fetching full details right now."
@@ -965,6 +1105,8 @@ async def evaluate_planner_turn(
         noted_bits.append(f"**{bud_val:,} {state.get('budget_currency', 'USD')}** budget")
     if detected_style:
         noted_bits.append(f"**{detected_style}** style")
+    if origin_just_confirmed and state.get("origin_location"):
+        noted_bits.append(f"starting from **{state['origin_location']}**")
     if detected_transport:
         noted_bits.append(f"**{detected_transport}** travel mode")
     noted_prefix = f"Noted {', '.join(noted_bits)}!{seasonal_hint_note or ' '}" if noted_bits else ""
@@ -1083,18 +1225,93 @@ async def evaluate_planner_turn(
             "validation_errors": [],
         }
 
+    # Confirm or collect starting location BEFORE asking how they want to travel,
+    # so distance & routes drive the exact transport options shown.
+    if not state.get("origin_confirmed"):
+        if origin_sentinel == "__INVALID__":
+            return {
+                "status": "validation_error",
+                "ready_to_plan": False,
+                "next_step": "origin",
+                "assistant_message": "I couldn't pinpoint that starting city/town on the map. Please enter a clear city or town (e.g., `Kochi`, `Bengaluru`, `Vadodara`) or add your **Home Location** in Profile.",
+                "options": ([f"Use Home: {eff_home_loc}"] if eff_home_loc else []),
+                "show_date_picker": False,
+                "show_origin_input": True,
+                "needs_home_location_cta": not bool(eff_home_loc),
+                "updated_state": state,
+                "validation_errors": ["Please specify a valid starting city or town."],
+            }
+        if origin_sentinel == "__MISSING__":
+            err_msg = (
+                f"To calculate distance, show the best routes on the map, and suggest the right transport options to **{dest}**, please confirm your saved Home Location (**{eff_home_loc}**) or type another starting city/town below."
+                if eff_home_loc
+                else f"To calculate distance, show the best routes on the map, and recommend the right transport options to **{dest}**, please add your **Home Location** in Profile or enter a specific starting city/town below (e.g., `Kochi`, `Bengaluru`)."
+            )
+            return {
+                "status": "validation_error",
+                "ready_to_plan": False,
+                "next_step": "origin",
+                "assistant_message": err_msg,
+                "options": ([f"Use Home: {eff_home_loc}"] if eff_home_loc else []),
+                "show_date_picker": False,
+                "show_origin_input": True,
+                "needs_home_location_cta": not bool(eff_home_loc),
+                "updated_state": state,
+                "validation_errors": ["Starting location or Home Location is needed to compute distance and routes."],
+            }
+        if origin_sentinel == "__ASK_DIFFERENT__":
+            return {
+                "status": "needs_input",
+                "ready_to_plan": False,
+                "next_step": "origin",
+                "assistant_message": f"Sure — which city or town are you starting your trip to **{dest}** from?",
+                "options": [],
+                "show_date_picker": False,
+                "show_origin_input": True,
+                "needs_home_location_cta": False,
+                "updated_state": state,
+                "validation_errors": [],
+            }
+        if eff_home_loc:
+            return {
+                "status": "needs_input",
+                "ready_to_plan": False,
+                "next_step": "origin",
+                "assistant_message": f"{noted_prefix}Are you traveling from your saved home location (**{eff_home_loc}**), or starting from another location?",
+                "options": [f"Use Home: {eff_home_loc}"],
+                "show_date_picker": False,
+                "show_origin_input": True,
+                "needs_home_location_cta": False,
+                "updated_state": state,
+                "validation_errors": [],
+            }
+        return {
+            "status": "needs_input",
+            "ready_to_plan": False,
+            "next_step": "origin",
+            "assistant_message": f"{noted_prefix}From where are you starting to travel to **{dest}**? Enter your starting city/town below — or add your **Home Location** in Profile so VoyageIQ uses it automatically.",
+            "options": [],
+            "show_date_picker": False,
+            "show_origin_input": True,
+            "needs_home_location_cta": True,
+            "updated_state": state,
+            "validation_errors": [],
+        }
+
+    active_origin = (state.get("origin_location") or eff_home_loc or "").strip() or None
+
     if not state.get("transport_preference"):
-        origin_info = compute_origin_travel(eff_home_loc, dest) if eff_home_loc else None
+        origin_info = compute_origin_travel(active_origin, dest) if active_origin else None
         if origin_info:
             state["origin_travel_summary"] = origin_info["summary_line"]
             state["origin_distance_km"] = origin_info["distance_km"]
             transport_prompt = (
                 f"{noted_prefix}{origin_info['summary_line']} "
-                f"How are you planning to travel to **{dest}** and get around during your trip?"
+                f"Here are the best routes below based on this distance — how are you planning to travel to **{dest}** and get around?"
             )
             transport_options = origin_info["recommended_modes"]
-        elif eff_home_loc:
-            origin_city = eff_home_loc.split(",")[0].strip() or eff_home_loc
+        elif active_origin:
+            origin_city = active_origin.split(",")[0].strip() or active_origin
             transport_prompt = (
                 f"{noted_prefix}Traveling from **{origin_city}** to **{dest}** — how are you planning to travel and get around?"
             )
@@ -1121,6 +1338,7 @@ async def evaluate_planner_turn(
             "assistant_message": transport_prompt,
             "options": transport_options,
             "show_date_picker": False,
+            "origin_travel": origin_info,
             "updated_state": state,
             "validation_errors": [],
         }
@@ -1143,6 +1361,16 @@ async def evaluate_planner_turn(
             "validation_errors": [final_date_err],
         }
 
+    final_origin_info = (
+        compute_origin_travel(
+            active_origin,
+            dest,
+            travel_mode=_transport_mode_for_routes(state.get("transport_preference")),
+        )
+        if active_origin
+        else None
+    )
+
     return {
         "status": "ready",
         "ready_to_plan": True,
@@ -1155,6 +1383,7 @@ async def evaluate_planner_turn(
         ),
         "options": [],
         "show_date_picker": False,
+        "origin_travel": final_origin_info,
         "updated_state": state,
         "validation_errors": [],
     }

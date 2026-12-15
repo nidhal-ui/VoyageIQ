@@ -873,6 +873,7 @@ class PlannerEvaluateRequest(BaseModel):
     client_today: Optional[str] = None
     home_location: Optional[str] = None
     home_currency: Optional[str] = None
+    origin_location: Optional[str] = None
 
 
 class PlannerEvaluateResponse(BaseModel):
@@ -886,6 +887,9 @@ class PlannerEvaluateResponse(BaseModel):
     options: list[str] = Field(default_factory=list)
     show_date_picker: bool = False
     show_budget_input: bool = False
+    show_origin_input: bool = False
+    needs_home_location_cta: bool = False
+    origin_travel: Optional[dict] = None
     updated_state: dict = Field(default_factory=dict)
     validation_errors: list[str] = Field(default_factory=list)
 
@@ -932,6 +936,7 @@ class ChatbotRequest(BaseModel):
     chat_history: list[dict] = Field(default_factory=list, description="List of previous messages in format [{'role': 'user', 'content': '...'}, ...]")
     current_itinerary: Optional[list[dict]] = Field(default=None, description="Optional current day-by-day itinerary so follow-ups can regenerate meals/stops live.")
     home_location: Optional[str] = None
+    origin_location: Optional[str] = None
 
 
 class RetrievedChunkInfo(BaseModel):
@@ -974,6 +979,7 @@ class PlanTripRequest(BaseModel):
     client_today: Optional[str] = None
     home_location: Optional[str] = None
     home_currency: Optional[str] = None
+    origin_location: Optional[str] = None
 
 
 class DayItinerary(BaseModel):

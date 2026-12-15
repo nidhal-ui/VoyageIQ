@@ -74,6 +74,7 @@ async def evaluate_planner_readiness(
         client_today=request.client_today,
         home_location=home_loc,
         home_currency=home_curr,
+        origin_location=request.origin_location,
     )
 
 @router.get(
@@ -276,7 +277,7 @@ async def travel_chatbot(
             ]
             extra_lines.append("[CURRENT USER ITINERARY]\n" + "\n".join(itin_summary))
         pref = crud.get_preference(db, current_user.id) if (current_user and getattr(current_user, "id", None) and hasattr(db, "query")) else None
-        home_loc = request.home_location or (getattr(pref, "home_location", None) if pref else None)
+        home_loc = request.origin_location or request.home_location or (getattr(pref, "home_location", None) if pref else None)
         if home_loc:
             from services.origin_travel import compute_origin_travel
             doc_coords = (getattr(document, "metadata", None) or {}).get("coordinates")
@@ -389,7 +390,7 @@ async def plan_trip_endpoint(
         crud.get_trip(db, request.trip_id, current_user.id)
 
     pref = crud.get_preference(db, current_user.id)
-    home_loc = request.home_location or (getattr(pref, "home_location", None) if pref else None)
+    home_loc = request.origin_location or request.home_location or (getattr(pref, "home_location", None) if pref else None)
     home_curr = request.home_currency or (getattr(pref, "home_currency", None) if pref else None)
 
     return await plan_trip(
